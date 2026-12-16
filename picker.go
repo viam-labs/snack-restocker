@@ -20,10 +20,12 @@ import (
 	"go.viam.com/rdk/services/vision"
 )
 
-// Picker is a standalone bin pick: find a snack bag with a segmenting vision
-// service, grab it and lift it. It needs only a gripper, the vision service, a
-// motion service and the gripper's tool frame; every robot-specific value is
-// an attribute.
+// Picker is a standalone bin pick. In vision mode it finds a snack bag with a
+// segmenting vision service, grabs it and lifts it; it needs only a gripper,
+// the vision service, a motion service and the gripper's tool frame. In fixed
+// mode it replays three saved poses (find, reach, lift) with no vision at all,
+// and fallback_to_fixed runs that fixed pick when the vision pick finds no bag
+// it can reach. Every robot-specific value is an attribute.
 var Picker = resource.NewModel("viam", "snack-restocker", "picker")
 
 func init() {
@@ -34,7 +36,7 @@ func init() {
 	)
 }
 
-// Defaults for the picker model. The restocker model uses the same values.
+// Defaults for the picker model.
 const (
 	defaultMotionName           = "builtin"
 	defaultApproachMm           = 120.0 // hover height above the top of the bag
@@ -68,11 +70,26 @@ type BinBoundsConfig struct {
 	Max Vec3 `json:"max"`
 }
 
+// Pick modes.
+const (
+	modeVision = "vision"
+	modeFixed  = "fixed"
+)
+
 // PickerConfig configures the picker model.
 type PickerConfig struct {
 	Gripper  string `json:"gripper"`
-	Vision   string `json:"vision"`
-	TCPFrame string `json:"tcp_frame"`
+	Vision   string `json:"vision,omitempty"`
+	TCPFrame string `json:"tcp_frame,omitempty"`
+
+	// Mode is "vision" (default) or "fixed".
+	Mode string `json:"mode,omitempty"`
+	// FixedPickPoses are the find, reach and lift pose switches the fixed pick
+	// replays, in that order.
+	FixedPickPoses []string `json:"fixed_pick_poses,omitempty"`
+	// FallbackToFixed runs the fixed pick when a vision pick finds no bag it
+	// can reach.
+	FallbackToFixed bool `json:"fallback_to_fixed,omitempty"`
 
 	Motion   string `json:"motion,omitempty"`
 	ViewPose string `json:"view_pose,omitempty"`
@@ -93,14 +110,34 @@ type PickerConfig struct {
 	StepDelayMs *float64 `json:"step_delay_ms,omitempty"`
 }
 
-// Validate requires the gripper, vision service and tool frame, and returns
-// the gripper, vision, motion and view-pose switch as required dependencies.
+// Validate requires the gripper always; the vision service and tool frame
+// unless mode is fixed; and fixed_pick_poses for fixed mode or
+// fallback_to_fixed. It returns every resource it names as a required
+// dependency.
 func (cfg *PickerConfig) Validate(path string) ([]string, []string, error) {
-	for _, f := range []struct{ name, value string }{
-		{"gripper", cfg.Gripper}, {"vision", cfg.Vision}, {"tcp_frame", cfg.TCPFrame},
-	} {
-		if f.value == "" {
-			return nil, nil, resource.NewConfigValidationFieldRequiredError(path, f.name)
+	if cfg.Gripper == "" {
+		return nil, nil, resource.NewConfigValidationFieldRequiredError(path, "gripper")
+	}
+	switch cfg.Mode {
+	case "", modeVision, modeFixed:
+	default:
+		return nil, nil, fmt.Errorf("%s: mode must be %q or %q, got %q", path, modeVision, modeFixed, cfg.Mode)
+	}
+	if cfg.Mode != modeFixed && cfg.Vision == "" {
+		return nil, nil, resource.NewConfigValidationFieldRequiredError(path, "vision")
+	}
+	if cfg.Vision != "" && cfg.TCPFrame == "" {
+		return nil, nil, resource.NewConfigValidationFieldRequiredError(path, "tcp_frame")
+	}
+	if cfg.FixedPickPoses != nil || cfg.Mode == modeFixed || cfg.FallbackToFixed {
+		if len(cfg.FixedPickPoses) != 3 {
+			return nil, nil, fmt.Errorf("%s: fixed_pick_poses must list 3 pose switches (find, reach, lift), got %d",
+				path, len(cfg.FixedPickPoses))
+		}
+		for _, name := range cfg.FixedPickPoses {
+			if name == "" {
+				return nil, nil, fmt.Errorf("%s: fixed_pick_poses must not contain an empty name", path)
+			}
 		}
 	}
 	nonNegative := map[string]*float64{
@@ -129,13 +166,17 @@ func (cfg *PickerConfig) Validate(path string) ([]string, []string, error) {
 		return nil, nil, fmt.Errorf("%s: bin_bounds_mm min must not exceed max on any axis", path)
 	}
 
-	deps := []string{
-		gripper.Named(cfg.Gripper).String(),
-		vision.Named(cfg.Vision).String(),
-		motion.Named(cfg.motionName()).String(),
+	deps := []string{gripper.Named(cfg.Gripper).String()}
+	if cfg.Vision != "" {
+		deps = append(deps, vision.Named(cfg.Vision).String(), motion.Named(cfg.motionName()).String())
 	}
 	if cfg.ViewPose != "" {
 		deps = append(deps, toggleswitch.Named(cfg.ViewPose).String())
+	}
+	for _, name := range cfg.FixedPickPoses {
+		if dep := toggleswitch.Named(name).String(); !containsString(deps, dep) {
+			deps = append(deps, dep)
+		}
 	}
 	return deps, nil, nil
 }
@@ -171,6 +212,9 @@ func (cfg *PickerConfig) settings() pickSettings {
 		openCmd:         cfg.GripperOpenCommand,
 		closeCmd:        cfg.GripperCloseCommand,
 		stepDelay:       time.Duration(orDefault(cfg.StepDelayMs, defaultStepDelayMs) * float64(time.Millisecond)),
+		mode:            cfg.Mode,
+		fixedPoseNames:  cfg.FixedPickPoses,
+		fallbackToFixed: cfg.FallbackToFixed,
 	}
 	if cfg.MaxBags != nil {
 		ps.maxBags = *cfg.MaxBags
@@ -207,6 +251,10 @@ type pickSettings struct {
 	openCmd, closeCmd map[string]interface{}
 
 	stepDelay time.Duration
+
+	mode            string   // "" or "vision": the vision pick; "fixed": the fixed pick
+	fixedPoseNames  []string // find, reach, lift; nil: no fixed pick
+	fallbackToFixed bool     // run the fixed pick when the vision pick finds no reachable bag
 }
 
 // withOverrides returns the settings with any per-call options in cmd applied.
@@ -226,8 +274,8 @@ func (ps pickSettings) withOverrides(cmd map[string]interface{}) pickSettings {
 	return ps
 }
 
-// picker runs picks. It knows nothing about the restock state machine or the
-// restocker's pose switches; the restocker model builds one internally.
+// picker runs picks: the vision pick, the fixed pick, or the first falling
+// back to the second. Placing the bag is the restock coordinator's job.
 type picker struct {
 	resource.AlwaysRebuild
 
@@ -236,9 +284,11 @@ type picker struct {
 	cfg    pickSettings
 
 	gripper  gripper.Gripper
-	vision   vision.Service      // nil only inside a restocker without sam3-vision
-	motion   motion.Service      // nil only inside a restocker without builtin motion
+	vision   vision.Service      // nil on a fixed-only picker
+	motion   motion.Service      // nil on a fixed-only picker
 	viewPose toggleswitch.Switch // nil: segment from the current pose
+	// The fixed pick's find, reach and lift switches; nil without fixed_pick_poses.
+	fixedPoses []toggleswitch.Switch
 
 	// Per-pick snapshots; uploadSnapshot overrides the upload in tests.
 	uploadSnapshot snapshotUploader
@@ -281,13 +331,16 @@ func NewPicker(ctx context.Context, deps resource.Dependencies, name resource.Na
 	if err != nil {
 		return nil, err
 	}
-	visionSvc, err := vision.FromDependencies(deps, conf.Vision)
-	if err != nil {
-		return nil, err
-	}
-	motionSvc, err := motion.FromDependencies(deps, conf.motionName())
-	if err != nil {
-		return nil, err
+	// Vision and motion are nil on a fixed-only picker.
+	var visionSvc vision.Service
+	var motionSvc motion.Service
+	if conf.Vision != "" {
+		if visionSvc, err = vision.FromDependencies(deps, conf.Vision); err != nil {
+			return nil, err
+		}
+		if motionSvc, err = motion.FromDependencies(deps, conf.motionName()); err != nil {
+			return nil, err
+		}
 	}
 	var viewPose toggleswitch.Switch
 	if conf.ViewPose != "" {
@@ -295,7 +348,15 @@ func NewPicker(ctx context.Context, deps resource.Dependencies, name resource.Na
 			return nil, err
 		}
 	}
-	return newPicker(name, logger, conf.settings(), g, visionSvc, motionSvc, viewPose), nil
+	pk := newPicker(name, logger, conf.settings(), g, visionSvc, motionSvc, viewPose)
+	for _, poseName := range conf.FixedPickPoses {
+		sw, err := toggleswitch.FromDependencies(deps, poseName)
+		if err != nil {
+			return nil, err
+		}
+		pk.fixedPoses = append(pk.fixedPoses, sw)
+	}
+	return pk, nil
 }
 
 func (p *picker) Name() resource.Name { return p.name }
@@ -342,7 +403,7 @@ func (p *picker) pick(ctx context.Context, cmd map[string]interface{}, command s
 	}
 	defer done()
 	p.statusStart(command)
-	result, err := p.runPick(runCtx, cmd)
+	result, err := p.runMode(runCtx, cmd)
 	if err != nil {
 		if runCtx.Err() != nil && ctx.Err() == nil {
 			err = fmt.Errorf("stopped: %w", err)
@@ -353,6 +414,128 @@ func (p *picker) pick(ctx context.Context, cmd map[string]interface{}, command s
 	}
 	p.finishFromResult(result, "pick_snack")
 	return result, nil
+}
+
+// runMode runs the pick in the mode the call or config asks for, falling back
+// from a vision pick to the fixed pick when that is configured and the vision
+// pick found no bag it could reach.
+func (p *picker) runMode(ctx context.Context, cmd map[string]interface{}) (map[string]interface{}, error) {
+	mode := p.cfg.mode
+	if v, ok := cmd["mode"].(string); ok && v != "" {
+		mode = v
+	}
+	fallback := p.cfg.fallbackToFixed
+	if v, ok := cmd["fallback_to_fixed"].(bool); ok {
+		fallback = v
+	}
+	switch mode {
+	case modeFixed:
+		return p.runFixedPick(ctx, cmd, nil)
+	case "", modeVision:
+	default:
+		return nil, fmt.Errorf("unknown mode %q; use %q or %q", mode, modeVision, modeFixed)
+	}
+
+	result, err := p.runPick(ctx, cmd)
+	if !fallback || ctx.Err() != nil {
+		return result, err
+	}
+	var noBag noBagError
+	var reason string
+	switch {
+	case err != nil && errors.As(err, &noBag):
+		reason = err.Error()
+	case err == nil && result["status"] == "failed":
+		reason, _ = result["error"].(string)
+	default:
+		// Success, a dry run or hover, or a failure at or after the bag:
+		// nothing to fall back from.
+		return result, err
+	}
+	p.logger.Infof("vision pick found no reachable bag (%s); running the fixed pick", reason)
+	p.statusEvent("fallback_fixed", "vision pick found no reachable bag; running the fixed pick", map[string]interface{}{
+		"fallback_reason": reason,
+	})
+	from := map[string]interface{}{"mode": modeVision, "status": "failed", "error": reason}
+	if result != nil {
+		from["attempts"] = result["attempts"]
+		from["candidates"] = result["candidates"]
+	}
+	return p.runFixedPick(ctx, cmd, from)
+}
+
+// runFixedPick replays the fixed pick: go to the find pose and open the
+// gripper, go to the reach pose and close it, then go to the lift pose. It uses
+// no vision, so it only grabs a bag if one is where the reach pose was taught.
+// fallbackFrom, when set, is the vision pick it replaces.
+func (p *picker) runFixedPick(ctx context.Context, cmd map[string]interface{}, fallbackFrom map[string]interface{}) (map[string]interface{}, error) {
+	if len(p.fixedPoses) != 3 {
+		return nil, errors.New("the fixed pick needs fixed_pick_poses: the find, reach and lift pose switches")
+	}
+	dryRun, _ := cmd["dry_run"].(bool)
+	hoverOnly, _ := cmd["hover_only"].(bool)
+	names := p.cfg.fixedPoseNames
+	steps := []interface{}{}
+	step := 0
+	next := func() int {
+		step++
+		return step
+	}
+	result := map[string]interface{}{"mode": modeFixed, "dry_run": dryRun, "hover_only": hoverOnly, "poses": names}
+	if fallbackFrom != nil {
+		result["fallback"] = true
+		result["fallback_from"] = fallbackFrom
+	}
+	finish := func(status string) map[string]interface{} {
+		result["pick_snack"] = status
+		result["status"] = status
+		result["steps"] = steps
+		result["steps_completed"] = step
+		return result
+	}
+	p.statusEvent("", "", map[string]interface{}{"mode": modeFixed, "target": nil})
+	if dryRun {
+		return finish("planned"), nil
+	}
+
+	p.statusEvent("fixed_find", "moving to "+names[0], nil)
+	if err := p.goToPose(ctx, p.fixedPoses[0], names[0], next(), &steps); err != nil {
+		return nil, err
+	}
+	if err := p.openGripper(ctx, next(), &steps); err != nil {
+		return nil, err
+	}
+	if hoverOnly {
+		return finish("hovering"), nil
+	}
+	p.statusEvent("fixed_reach", "moving to "+names[1], nil)
+	if err := p.goToPose(ctx, p.fixedPoses[1], names[1], next(), &steps); err != nil {
+		return nil, err
+	}
+	p.statusEvent("gripping", "closing gripper at "+names[1], nil)
+	if err := p.closeGripper(ctx, next(), &steps); err != nil {
+		return nil, err
+	}
+	p.statusEvent("lifting", "moving to "+names[2], nil)
+	if err := p.goToPose(ctx, p.fixedPoses[2], names[2], next(), &steps); err != nil {
+		return nil, err
+	}
+	return finish("complete"), nil
+}
+
+// noBagError marks a vision pick that ended before reaching any bag: the
+// vision service failed or found no plausible bag. A fallback may follow it.
+type noBagError struct{ error }
+
+func (e noBagError) Unwrap() error { return e.error }
+
+func containsString(list []string, s string) bool {
+	for _, v := range list {
+		if v == s {
+			return true
+		}
+	}
+	return false
 }
 
 // DoCommand implements the picker contract: pick (alias pick_snack), status
@@ -383,7 +566,8 @@ func (p *picker) DoCommand(ctx context.Context, cmd map[string]interface{}) (map
 	return map[string]interface{}{
 		"error": fmt.Sprintf("unknown command: %v", keys),
 		"usage": `send {"pick": true} to find, grab and lift a snack bag ` +
-			`(options: dry_run, hover_only, approach_mm, grasp_depth_mm, hover_above_rim_mm, max_bags), ` +
+			`(options: mode ("vision" or "fixed"), fallback_to_fixed, dry_run, hover_only, ` +
+			`approach_mm, grasp_depth_mm, hover_above_rim_mm, max_bags), ` +
 			`{"status": true} for the live status of the current or last pick, ` +
 			`or {"stop": true} to cancel a running pick`,
 		"supported_commands": []interface{}{"pick", "pick_snack", "status", "get_pick_status", "stop"},
@@ -402,9 +586,13 @@ func (p *picker) Close(context.Context) error {
 
 // goToViewPose moves to the pose saved on the view-pose switch.
 func (p *picker) goToViewPose(ctx context.Context, step int, steps *[]interface{}) error {
-	name := p.cfg.viewPoseName
+	return p.goToPose(ctx, p.viewPose, p.cfg.viewPoseName, step, steps)
+}
+
+// goToPose moves to the pose saved on an arm-position-saver switch.
+func (p *picker) goToPose(ctx context.Context, sw toggleswitch.Switch, name string, step int, steps *[]interface{}) error {
 	p.logger.Infof("pick step %d: moving to saved pose '%s'", step, name)
-	if err := p.viewPose.SetPosition(ctx, goToSavedPose, nil); err != nil {
+	if err := sw.SetPosition(ctx, goToSavedPose, nil); err != nil {
 		return err
 	}
 	if err := sleep(ctx, p.cfg.stepDelay); err != nil {

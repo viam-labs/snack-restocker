@@ -11,10 +11,9 @@ import (
 	generic "go.viam.com/rdk/services/generic"
 )
 
-// PickStatus is a sensor whose readings are a picker's (or restocker's) live
-// pick status, so the app's CONTROL tab, data capture and triggers can follow a
-// pick as it runs. It talks to the service only through get_pick_status, which
-// both models answer.
+// PickStatus is a sensor whose readings are a picker's live pick status, so
+// the app's CONTROL tab, data capture and triggers can follow a pick as it
+// runs. It talks to the service only through get_pick_status.
 var PickStatus = resource.NewModel("viam", "snack-restocker", "pick-status")
 
 func init() {
@@ -25,8 +24,9 @@ func init() {
 	)
 }
 
-// PickStatusConfig names the picker or restocker service to report on.
-// restocker is the older name for picker; set one of them.
+// PickStatusConfig names the picker service to report on. restocker is an
+// older name for the picker attribute, kept so existing configs still load;
+// set one of them.
 type PickStatusConfig struct {
 	Picker    string `json:"picker,omitempty"`
 	Restocker string `json:"restocker,omitempty"`
@@ -57,7 +57,7 @@ type pickStatusSensor struct {
 	resource.AlwaysRebuild
 	resource.TriviallyCloseable
 
-	restocker resource.Resource
+	svc resource.Resource
 }
 
 func newPickStatus(ctx context.Context, deps resource.Dependencies, rawConf resource.Config, logger logging.Logger) (sensor.Sensor, error) {
@@ -65,17 +65,17 @@ func newPickStatus(ctx context.Context, deps resource.Dependencies, rawConf reso
 	if err != nil {
 		return nil, err
 	}
-	restocker, err := generic.FromProvider(deps, conf.target())
+	svc, err := generic.FromProvider(deps, conf.target())
 	if err != nil {
 		return nil, err
 	}
-	return &pickStatusSensor{Named: rawConf.ResourceName().AsNamed(), restocker: restocker}, nil
+	return &pickStatusSensor{Named: rawConf.ResourceName().AsNamed(), svc: svc}, nil
 }
 
 // Readings is the service's get_pick_status without the event history, so
 // each captured reading stays small; the history is in get_pick_status.
 func (p *pickStatusSensor) Readings(ctx context.Context, extra map[string]interface{}) (map[string]interface{}, error) {
-	status, err := p.restocker.DoCommand(ctx, map[string]interface{}{"get_pick_status": true})
+	status, err := p.svc.DoCommand(ctx, map[string]interface{}{"get_pick_status": true})
 	if err != nil {
 		return nil, err
 	}
@@ -92,5 +92,5 @@ func (p *pickStatusSensor) Readings(ctx context.Context, extra map[string]interf
 }
 
 func (p *pickStatusSensor) DoCommand(ctx context.Context, cmd map[string]interface{}) (map[string]interface{}, error) {
-	return p.restocker.DoCommand(ctx, map[string]interface{}{"get_pick_status": true})
+	return p.svc.DoCommand(ctx, map[string]interface{}{"get_pick_status": true})
 }

@@ -30,8 +30,12 @@ type standaloneRig struct {
 	moves      []r3.Vector
 	components []string
 	grips      []interface{}
+	// visited lists the fixed-pose switches moved to, in order.
+	visited []string
 	// move, if set, runs inside the fake planner before the move is accepted.
 	move func(ctx context.Context) error
+	// grab, if set, is the error the gripper's Grab returns.
+	grab error
 }
 
 func newStandaloneRig(t *testing.T, conf *PickerConfig, sam3Resp map[string]interface{}) *standaloneRig {
@@ -44,7 +48,7 @@ func newStandaloneRig(t *testing.T, conf *PickerConfig, sam3Resp map[string]inte
 	}
 	g.GrabFunc = func(ctx context.Context, extra map[string]interface{}) (bool, error) {
 		rig.grips = append(rig.grips, "grab")
-		return true, nil
+		return rig.grab == nil, rig.grab
 	}
 	g.DoFunc = func(ctx context.Context, cmd map[string]interface{}) (map[string]interface{}, error) {
 		rig.grips = append(rig.grips, cmd)
@@ -70,9 +74,23 @@ func newStandaloneRig(t *testing.T, conf *PickerConfig, sam3Resp map[string]inte
 	}
 	deps := resource.Dependencies{
 		gripper.Named(conf.Gripper):         g,
-		vision.Named(conf.Vision):           v,
-		motion.Named(conf.motionName()):     m,
 		generic.Named("unrelated-resource"): inject.NewGenericService("unrelated-resource"),
+	}
+	if conf.Vision != "" {
+		deps[vision.Named(conf.Vision)] = v
+		deps[motion.Named(conf.motionName())] = m
+	}
+	for _, name := range conf.FixedPickPoses {
+		name := name
+		sw := inject.NewSwitch(name)
+		sw.SetPositionFunc = func(ctx context.Context, position uint32, extra map[string]interface{}) error {
+			if position != goToSavedPose {
+				t.Fatalf("%s: SetPosition(%d), want %d", name, position, goToSavedPose)
+			}
+			rig.visited = append(rig.visited, name)
+			return nil
+		}
+		deps[toggleswitch.Named(name)] = sw
 	}
 	if conf.StepDelayMs == nil {
 		conf.StepDelayMs = f64(0)
@@ -390,32 +408,6 @@ func TestPickerRefusesASecondPickAndStopCancelsTheFirst(t *testing.T) {
 	}
 }
 
-func TestRestockerPickAndPlaceHoldsThePickLock(t *testing.T) {
-	rig := withPlacePoses(newPickRig(t, twoBags()))
-	moving := make(chan struct{})
-	release := make(chan struct{})
-	rig.refuse = func(p r3.Vector, a graspAngle) bool {
-		select {
-		case <-moving:
-		default:
-			close(moving)
-			<-release
-		}
-		return false
-	}
-	done := make(chan struct{})
-	go func() {
-		rig.s.DoCommand(context.Background(), map[string]interface{}{"pick_and_place": true})
-		close(done)
-	}()
-	<-moving
-	if _, err := rig.s.DoCommand(context.Background(), map[string]interface{}{"pick_snack": true}); !errors.Is(err, errPickRunning) {
-		t.Fatalf("pick_snack during pick_and_place: err=%v", err)
-	}
-	close(release)
-	<-done
-}
-
 func TestPickerUnknownCommand(t *testing.T) {
 	rig := newStandaloneRig(t, newRobotConfig(), twoBags())
 	resp, _ := rig.p.DoCommand(context.Background(), map[string]interface{}{"restock": true})
@@ -427,7 +419,7 @@ func TestPickerUnknownCommand(t *testing.T) {
 func TestPickStatusSensorOnPicker(t *testing.T) {
 	rig := newStandaloneRig(t, newRobotConfig(), twoBags())
 	rig.p.DoCommand(context.Background(), map[string]interface{}{"pick": true, "dry_run": true})
-	readings, err := (&pickStatusSensor{restocker: rig.p}).Readings(context.Background(), nil)
+	readings, err := (&pickStatusSensor{svc: rig.p}).Readings(context.Background(), nil)
 	if err != nil || readings["phase"] != "planned" || readings["command"] != "pick" {
 		t.Fatalf("readings=%v err=%v", readings, err)
 	}
