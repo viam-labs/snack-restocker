@@ -10,7 +10,7 @@
     {
       "api": "rdk:service:generic",
       "model": "viam:snack-restocker:picker",
-      "short_description": "Finds a snack bag with a segmenting vision service, or at fixed poses, grabs it and lifts it. Every robot-specific value is an attribute.",
+      "short_description": "Picks a snack bag from a bin by vision, at fixed poses, or by vision with a fixed fallback.",
       "markdown_link": "viam_snack-restocker_picker.md"
     },
     {
