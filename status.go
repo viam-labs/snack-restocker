@@ -5,9 +5,9 @@ import (
 	"time"
 )
 
-// Live status of the current or last pick_snack / pick_and_place run, readable
-// with the get_pick_status DoCommand (and the pick-status sensor) while the
-// run is still moving the arm.
+// Live status of the current or last pick (pick / pick_snack, or a restocker's
+// pick_and_place), readable with the status / get_pick_status DoCommand (and
+// the pick-status sensor) while the run is still moving the arm.
 
 const maxStatusEvents = 50
 
@@ -24,8 +24,8 @@ func statusTime(t time.Time) string {
 }
 
 // statusStart begins a new run, clearing the previous run's status.
-func (s *snackRestockerRestocker) statusStart(command string) {
-	p := &s.pickStatus
+func (pk *picker) statusStart(command string) {
+	p := &pk.status
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	now := time.Now()
@@ -45,8 +45,8 @@ func (s *snackRestockerRestocker) statusStart(command string) {
 
 // statusEvent moves the run to phase, records it as an event, and merges set
 // into the status. It is a no-op outside a run.
-func (s *snackRestockerRestocker) statusEvent(phase, message string, set map[string]interface{}) {
-	p := &s.pickStatus
+func (pk *picker) statusEvent(phase, message string, set map[string]interface{}) {
+	p := &pk.status
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.fields == nil {
@@ -73,24 +73,24 @@ func (s *snackRestockerRestocker) statusEvent(phase, message string, set map[str
 }
 
 // statusFinish ends the run with a final phase such as complete or failed.
-func (s *snackRestockerRestocker) statusFinish(phase, message string) {
-	s.statusEvent(phase, message, map[string]interface{}{"running": false})
+func (pk *picker) statusFinish(phase, message string) {
+	pk.statusEvent(phase, message, map[string]interface{}{"running": false})
 }
 
 // finishFromResult ends the run using the status a pick command returned,
 // e.g. result["pick_snack"] == "complete".
-func (s *snackRestockerRestocker) finishFromResult(result map[string]interface{}, key string) {
+func (pk *picker) finishFromResult(result map[string]interface{}, key string) {
 	phase, _ := result[key].(string)
 	if phase == "" {
 		phase = "done"
 	}
 	message, _ := result["error"].(string)
-	s.statusFinish(phase, message)
+	pk.statusFinish(phase, message)
 }
 
-// pickStatusReport is a copy of the status plus its event history.
-func (s *snackRestockerRestocker) pickStatusReport(withEvents bool) map[string]interface{} {
-	p := &s.pickStatus
+// statusReport is a copy of the status plus its event history.
+func (pk *picker) statusReport(withEvents bool) map[string]interface{} {
+	p := &pk.status
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.fields == nil {

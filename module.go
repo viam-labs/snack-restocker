@@ -6,7 +6,7 @@ import (
 	"sync"
 	"time"
 
-	"go.viam.com/rdk/app"
+	"github.com/golang/geo/r3"
 	"go.viam.com/rdk/components/gripper"
 	toggleswitch "go.viam.com/rdk/components/switch"
 	"go.viam.com/rdk/logging"
@@ -31,9 +31,57 @@ const (
 // Pause after each move / gripper command.
 var stepDelay = time.Second
 
-// erh:vmodutils:arm-position-saver switches: SetPosition(1) records a pose,
-// SetPosition(2) goes to the saved pose.
-const goToSavedPose = 2
+// The restocker's built-in picker: today's xArm station values, which the
+// picker model takes as attributes instead.
+const (
+	sam3VisionName = "sam3-vision"    // vision service that segments the bin
+	motionName     = "builtin"        // motion service that moves the TCP
+	tcpFrame       = "gripper-tcp"    // frame the motion planner moves onto the bag
+	pickViewSwitch = "restock-1-find" // pose the camera looks at the bin from
+	// Top of the "bin" obstacle walls: its center z (170) plus half its height (380).
+	binRimZ = 360.0
+)
+
+// The "bin" obstacle's footprint (centered at (250, -439), 555 x 355 mm),
+// from the table to the top of the bin.
+var xArmBin = binBounds{
+	min: r3.Vector{X: 250 - 555.0/2, Y: -439 - 355.0/2, Z: -50},
+	max: r3.Vector{X: 250 + 555.0/2, Y: -439 + 355.0/2, Z: 450},
+}
+
+// Gripper rotations and the tilted-hover fallback the restocker's picker uses.
+var (
+	gripperRotations     = defaultGripperRotations
+	hoverFallbackTiltDeg = defaultHoverFallbackTiltDeg
+)
+
+// restockerPickSettings is the picker the restocker has always run, with the
+// restocker's grasp_depth_mm attribute applied.
+func restockerPickSettings(conf Config) pickSettings {
+	rim := binRimZ
+	graspDepth := defaultGraspDepthMm
+	if conf.GraspDepthMm != nil {
+		graspDepth = *conf.GraspDepthMm
+	}
+	return pickSettings{
+		gripperName:     gripperName,
+		visionName:      sam3VisionName,
+		motionName:      motionName,
+		tcpFrame:        tcpFrame,
+		viewPoseName:    pickViewSwitch,
+		rimZ:            &rim,
+		bin:             &xArmBin,
+		hoverAboveRimMm: defaultHoverAboveRimMm,
+		approachMm:      defaultApproachMm,
+		graspDepthMm:    graspDepth,
+		maxBags:         defaultMaxBags,
+		rotations:       gripperRotations,
+		fallbackTiltDeg: hoverFallbackTiltDeg,
+		openCmd:         map[string]interface{}{"set": gripperOpen},
+		closeCmd:        map[string]interface{}{"set": gripperClose},
+		stepDelay:       stepDelay,
+	}
+}
 
 // Phase 1: find the drawer.
 const findDrawerSwitch = "open-drawer-0-position"
@@ -168,16 +216,10 @@ type snackRestockerRestocker struct {
 	drawerOpener resource.Resource
 	drawerCloser resource.Resource
 
-	// Optional; nil when not on the machine. Used only by pick_snack.
-	vision vision.Service
-	motion motion.Service
-
-	// Per-pick snapshots; uploadSnapshot overrides the upload in tests.
-	uploadSnapshot snapshotUploader
-	viamClientMu   sync.Mutex
-	viamClient     *app.ViamClient
-
-	pickStatus pickStatus
+	// Runs pick_snack and the picks inside pick_and_place, and holds their
+	// status. Built from the fixed xArm values above; its vision and motion
+	// services are nil when not on the machine.
+	picker *picker
 
 	mu    sync.Mutex
 	state State
@@ -233,6 +275,8 @@ func NewRestocker(ctx context.Context, deps resource.Dependencies, name resource
 
 	cancelCtx, cancelFunc := context.WithCancel(context.Background())
 
+	pk := newPicker(name, logger, restockerPickSettings(conf), g, visionSvc, motionSvc, switches[pickViewSwitch])
+
 	s := &snackRestockerRestocker{
 		name:         name,
 		logger:       logger,
@@ -241,8 +285,7 @@ func NewRestocker(ctx context.Context, deps resource.Dependencies, name resource
 		switches:     switches,
 		drawerOpener: drawerOpener,
 		drawerCloser: drawerCloser,
-		vision:       visionSvc,
-		motion:       motionSvc,
+		picker:       pk,
 		state:        initialState,
 		cancelCtx:    cancelCtx,
 		cancelFunc:   cancelFunc,
@@ -363,15 +406,6 @@ func (s *snackRestockerRestocker) setGripper(ctx context.Context, value, step in
 // drawerFound reports whether the find-drawer pose has located the drawer.
 func (s *snackRestockerRestocker) drawerFound(ctx context.Context) bool {
 	return true
-}
-
-func sleep(ctx context.Context, d time.Duration) error {
-	select {
-	case <-ctx.Done():
-		return ctx.Err()
-	case <-time.After(d):
-		return nil
-	}
 }
 
 // runRestock runs the full sequence, driving the state machine.
@@ -532,31 +566,15 @@ func (s *snackRestockerRestocker) DoCommand(ctx context.Context, cmd map[string]
 	}
 
 	if pick, _ := cmd["pick_snack"].(bool); pick {
-		s.statusStart("pick_snack")
-		result, err := s.runPick(ctx, cmd)
-		if err != nil {
-			s.logger.Errorf("pick_snack failed: %v", err)
-			s.statusFinish("failed", err.Error())
-			return map[string]interface{}{"pick_snack": "failed", "error": err.Error()}, nil
-		}
-		s.finishFromResult(result, "pick_snack")
-		return result, nil
+		return s.picker.pick(ctx, cmd, "pick_snack")
 	}
 
 	if place, _ := cmd["pick_and_place"].(bool); place {
-		s.statusStart("pick_and_place")
-		result, err := s.runPickPlace(ctx, cmd)
-		if err != nil {
-			s.logger.Errorf("pick_and_place failed: %v", err)
-			s.statusFinish("failed", err.Error())
-			return map[string]interface{}{"pick_and_place": "failed", "error": err.Error()}, nil
-		}
-		s.finishFromResult(result, "pick_and_place")
-		return result, nil
+		return s.pickAndPlace(ctx, cmd)
 	}
 
 	if _, ok := cmd["get_pick_status"]; ok {
-		return s.pickStatusReport(true), nil
+		return s.picker.statusReport(true), nil
 	}
 
 	if _, ok := cmd["get_state"]; ok {
@@ -620,8 +638,29 @@ func (s *snackRestockerRestocker) Status(ctx context.Context) (map[string]interf
 	return map[string]interface{}{"state": string(s.currentState())}, nil
 }
 
-func (s *snackRestockerRestocker) Close(context.Context) error {
+// pickAndPlace runs pick_and_place holding the picker's arm lock, so it
+// cannot overlap a pick_snack.
+func (s *snackRestockerRestocker) pickAndPlace(ctx context.Context, cmd map[string]interface{}) (map[string]interface{}, error) {
+	runCtx, done, err := s.picker.begin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer done()
+	s.picker.statusStart("pick_and_place")
+	result, err := s.runPickPlace(runCtx, cmd)
+	if err != nil {
+		s.logger.Errorf("pick_and_place failed: %v", err)
+		s.picker.statusFinish("failed", err.Error())
+		return map[string]interface{}{"pick_and_place": "failed", "error": err.Error()}, nil
+	}
+	s.picker.finishFromResult(result, "pick_and_place")
+	return result, nil
+}
+
+func (s *snackRestockerRestocker) Close(ctx context.Context) error {
 	s.cancelFunc()
-	s.closeDataClient()
+	if s.picker != nil {
+		return s.picker.Close(ctx)
+	}
 	return nil
 }

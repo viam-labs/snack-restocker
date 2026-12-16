@@ -6,10 +6,29 @@ Drives an arm and gripper through a full snack restock: open the drawer, pick up
 
 This module provides the following model(s):
 
-- [`viam:snack-restocker:restocker`](viam_snack-restocker_restocker.md) - Generic service that runs the restock sequence and exposes its state machine through DoCommand.
-- `viam:snack-restocker:pick-status` - Sensor whose readings are a restocker's live `pick_snack` / `pick_and_place` status (see [`get_pick_status`](#get_pick_status)).
+- [`viam:snack-restocker:picker`](viam_snack-restocker_picker.md) - Generic service that picks one snack bag from a bin with a segmenting vision service. It needs only a gripper, the vision service, a motion service and a tool frame; every robot-specific value is an attribute. Use this one on a new robot.
+- [`viam:snack-restocker:restocker`](viam_snack-restocker_restocker.md) - Generic service that runs the xArm station's restock sequence and exposes its state machine through DoCommand. Its `pick_snack` runs a built-in picker with the station's fixed values. The rest of this page describes this model.
+- `viam:snack-restocker:pick-status` - Sensor whose readings are a picker's or restocker's live pick status (see [`get_pick_status`](#get_pick_status)).
 
-## Configuration
+## Picker quick start
+
+```json
+{
+  "name": "picker",
+  "api": "rdk:service:generic",
+  "model": "viam:snack-restocker:picker",
+  "attributes": {
+    "gripper": "right-gripper",
+    "vision": "sam3-vision",
+    "tcp_frame": "right-gripper-tcp",
+    "rim_z_mm": 360
+  }
+}
+```
+
+Then send `{"pick": true, "dry_run": true}`, then `{"pick": true, "hover_only": true}`, then `{"pick": true}`. See [the picker's page](viam_snack-restocker_picker.md) for every attribute and the `status` and `stop` commands.
+
+## Restocker configuration
 
 All attributes are optional:
 
@@ -239,7 +258,9 @@ On success:
 - `candidates` is the number of SAM3 segments, `rejected` how many failed the plausibility checks, and `plausible` how many bags it would try (at most `max_bags`).
 - `attempts` lists every refused hover or descend.
 
-`pick_snack` is `"planned"` for a dry run and `"hovering"` for `hover_only`. If no bag or rotation can be reached, it returns `"pick_snack": "failed"` with an `error` and the full `attempts` list, and the gripper is left open at the last pose reached. If no bag is found, `sam3-vision` returns an error, or the gripper or lift fails, it returns `{"pick_snack": "failed", "error": "<reason>"}` and the arm is left where it stopped.
+`pick_snack` is `"planned"` for a dry run and `"hovering"` for `hover_only`; the same value is also under `status`, as the picker model reports it. If no bag or rotation can be reached, it returns `"pick_snack": "failed"` with an `error` and the full `attempts` list, and the gripper is left open at the last pose reached. If no bag is found, `sam3-vision` returns an error, or the gripper or lift fails, it returns `{"pick_snack": "failed", "status": "failed", "error": "<reason>"}` and the arm is left where it stopped.
+
+A `pick_snack` or `pick_and_place` sent while one of them is already running fails with an error instead of moving the arm.
 
 ### `pick_and_place`
 
@@ -297,9 +318,11 @@ To see the status in the CONTROL tab, capture it to data, or set triggers on it,
   "name": "pick-status",
   "api": "rdk:component:sensor",
   "model": "viam:snack-restocker:pick-status",
-  "attributes": { "restocker": "code-1" }
+  "attributes": { "picker": "picker" }
 }
 ```
+
+`picker` names either a `picker` or a `restocker` service. `restocker` is accepted as the older name for the same attribute, so `{"restocker": "code-1"}` keeps working; set one or the other.
 
 `Readings` returns `get_pick_status` without `events`, so each captured reading stays small. Configure data capture on its `Readings` (for example at 2 Hz) to keep a history of every pick in DATA.
 
