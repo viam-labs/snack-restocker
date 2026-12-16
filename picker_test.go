@@ -408,32 +408,6 @@ func TestPickerRefusesASecondPickAndStopCancelsTheFirst(t *testing.T) {
 	}
 }
 
-func TestRestockerPickAndPlaceHoldsThePickLock(t *testing.T) {
-	rig := withPlacePoses(newPickRig(t, twoBags()))
-	moving := make(chan struct{})
-	release := make(chan struct{})
-	rig.refuse = func(p r3.Vector, a graspAngle) bool {
-		select {
-		case <-moving:
-		default:
-			close(moving)
-			<-release
-		}
-		return false
-	}
-	done := make(chan struct{})
-	go func() {
-		rig.s.DoCommand(context.Background(), map[string]interface{}{"pick_and_place": true})
-		close(done)
-	}()
-	<-moving
-	if _, err := rig.s.DoCommand(context.Background(), map[string]interface{}{"pick_snack": true}); !errors.Is(err, errPickRunning) {
-		t.Fatalf("pick_snack during pick_and_place: err=%v", err)
-	}
-	close(release)
-	<-done
-}
-
 func TestPickerUnknownCommand(t *testing.T) {
 	rig := newStandaloneRig(t, newRobotConfig(), twoBags())
 	resp, _ := rig.p.DoCommand(context.Background(), map[string]interface{}{"restock": true})
@@ -445,7 +419,7 @@ func TestPickerUnknownCommand(t *testing.T) {
 func TestPickStatusSensorOnPicker(t *testing.T) {
 	rig := newStandaloneRig(t, newRobotConfig(), twoBags())
 	rig.p.DoCommand(context.Background(), map[string]interface{}{"pick": true, "dry_run": true})
-	readings, err := (&pickStatusSensor{restocker: rig.p}).Readings(context.Background(), nil)
+	readings, err := (&pickStatusSensor{svc: rig.p}).Readings(context.Background(), nil)
 	if err != nil || readings["phase"] != "planned" || readings["command"] != "pick" {
 		t.Fatalf("readings=%v err=%v", readings, err)
 	}

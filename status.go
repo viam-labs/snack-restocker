@@ -5,8 +5,7 @@ import (
 	"time"
 )
 
-// Live status of the current or last pick (pick / pick_snack, or a restocker's
-// pick_and_place), readable with the status / get_pick_status DoCommand (and
+// Live status of the current or last pick (pick / pick_snack), readable with the status / get_pick_status DoCommand (and
 // the pick-status sensor) while the run is still moving the arm.
 
 const maxStatusEvents = 50

@@ -5,10 +5,8 @@ import (
 	"errors"
 	"math"
 	"testing"
-	"time"
 
 	"github.com/golang/geo/r3"
-	toggleswitch "go.viam.com/rdk/components/switch"
 	"go.viam.com/rdk/logging"
 	"go.viam.com/rdk/resource"
 	"go.viam.com/rdk/services/motion"
@@ -18,7 +16,7 @@ import (
 )
 
 type pickRig struct {
-	s         *snackRestockerRestocker
+	p         *picker
 	moves     []r3.Vector
 	rotations []float64
 	tilts     []float64
@@ -45,8 +43,6 @@ func angleOf(p r3.Vector, o spatialmath.Orientation) (graspAngle, bool) {
 // newPickRig fakes the switch, gripper, motion and sam3-vision resources and
 // records what pick_snack does with them.
 func newPickRig(t *testing.T, sam3Resp map[string]interface{}) *pickRig {
-	stepDelay = 0
-	t.Cleanup(func() { stepDelay = time.Second })
 	rig := &pickRig{}
 
 	sw := inject.NewSwitch(pickViewSwitch)
@@ -90,14 +86,7 @@ func newPickRig(t *testing.T, sam3Resp map[string]interface{}) *pickRig {
 	}
 
 	logger := logging.NewTestLogger(t)
-	rig.s = &snackRestockerRestocker{
-		logger:     logger,
-		gripper:    g,
-		switches:   map[string]toggleswitch.Switch{pickViewSwitch: sw},
-		picker:     newPicker(resource.Name{}, logger, restockerPickSettings(Config{}), g, v, m, sw),
-		state:      initialState,
-		cancelFunc: func() {},
-	}
+	rig.p = newPicker(resource.Name{}, logger, xArmPickSettings(), g, v, m, sw)
 	return rig
 }
 
@@ -122,7 +111,7 @@ func twoBags() map[string]interface{} {
 
 func TestPickSnackDryRunOnlyGoesToViewPose(t *testing.T) {
 	rig := newPickRig(t, twoBags())
-	resp, _ := rig.s.DoCommand(context.Background(), map[string]interface{}{"pick_snack": true, "dry_run": true})
+	resp, _ := rig.p.DoCommand(context.Background(), map[string]interface{}{"pick_snack": true, "dry_run": true})
 	if resp["pick_snack"] != "planned" {
 		t.Fatalf("dry run: %v", resp)
 	}
@@ -142,7 +131,7 @@ func TestPickSnackDryRunOnlyGoesToViewPose(t *testing.T) {
 
 func TestPickSnackHoverOnly(t *testing.T) {
 	rig := newPickRig(t, twoBags())
-	resp, _ := rig.s.DoCommand(context.Background(), map[string]interface{}{
+	resp, _ := rig.p.DoCommand(context.Background(), map[string]interface{}{
 		"pick_snack": true, "hover_only": true, "approach_mm": 80.0,
 	})
 	if resp["pick_snack"] != "hovering" {
@@ -158,7 +147,7 @@ func TestPickSnackHoverOnly(t *testing.T) {
 
 func TestPickSnackFullGrab(t *testing.T) {
 	rig := newPickRig(t, twoBags())
-	resp, _ := rig.s.DoCommand(context.Background(), map[string]interface{}{"pick_snack": true})
+	resp, _ := rig.p.DoCommand(context.Background(), map[string]interface{}{"pick_snack": true})
 	if resp["pick_snack"] != "complete" {
 		t.Fatalf("pick: %v", resp)
 	}
@@ -177,9 +166,6 @@ func TestPickSnackFullGrab(t *testing.T) {
 	if len(rig.grips) != 2 || rig.grips[0] != gripperOpen || rig.grips[1] != gripperClose {
 		t.Fatalf("gripper: %v", rig.grips)
 	}
-	if rig.s.currentState() != initialState {
-		t.Fatalf("pick_snack must not touch the restock state machine: %s", rig.s.currentState())
-	}
 }
 
 func TestPickSnackErrors(t *testing.T) {
@@ -190,7 +176,7 @@ func TestPickSnackErrors(t *testing.T) {
 	}
 	for name, sam3Resp := range cases {
 		rig := newPickRig(t, sam3Resp)
-		resp, _ := rig.s.DoCommand(context.Background(), map[string]interface{}{"pick_snack": true})
+		resp, _ := rig.p.DoCommand(context.Background(), map[string]interface{}{"pick_snack": true})
 		if resp["pick_snack"] != "failed" || resp["error"] == nil {
 			t.Fatalf("%s: %v", name, resp)
 		}
@@ -201,12 +187,8 @@ func TestPickSnackErrors(t *testing.T) {
 }
 
 func TestPickSnackWithoutServices(t *testing.T) {
-	logger := logging.NewTestLogger(t)
-	s := &snackRestockerRestocker{
-		logger: logger, state: initialState, cancelFunc: func() {},
-		picker: newPicker(resource.Name{}, logger, restockerPickSettings(Config{}), inject.NewGripper(gripperName), nil, nil, nil),
-	}
-	resp, _ := s.DoCommand(context.Background(), map[string]interface{}{"pick_snack": true})
+	p := newPicker(resource.Name{}, logging.NewTestLogger(t), xArmPickSettings(), inject.NewGripper(gripperName), nil, nil, nil)
+	resp, _ := p.DoCommand(context.Background(), map[string]interface{}{"pick_snack": true})
 	if resp["pick_snack"] != "failed" {
 		t.Fatalf("missing services: %v", resp)
 	}
@@ -222,7 +204,7 @@ func TestPickSnackSkipsImplausibleSegments(t *testing.T) {
 	rig := newPickRig(t, map[string]interface{}{
 		"objects": []interface{}{outsideBin, stretched, fragment, realBag},
 	})
-	resp, _ := rig.s.DoCommand(context.Background(), map[string]interface{}{"pick_snack": true, "dry_run": true})
+	resp, _ := rig.p.DoCommand(context.Background(), map[string]interface{}{"pick_snack": true, "dry_run": true})
 	if resp["pick_snack"] != "planned" {
 		t.Fatalf("dry run: %v", resp)
 	}
@@ -237,7 +219,7 @@ func TestPickSnackSkipsImplausibleSegments(t *testing.T) {
 func TestPickSnackFailsWhenNoSegmentIsPlausible(t *testing.T) {
 	outsideBin := segment(0.93, r3.Vector{X: 357, Y: -1539, Z: -887}, r3.Vector{X: 360, Y: 245, Z: 152})
 	rig := newPickRig(t, map[string]interface{}{"objects": []interface{}{outsideBin}})
-	resp, _ := rig.s.DoCommand(context.Background(), map[string]interface{}{"pick_snack": true})
+	resp, _ := rig.p.DoCommand(context.Background(), map[string]interface{}{"pick_snack": true})
 	if resp["pick_snack"] != "failed" || len(rig.moves) != 0 || len(rig.grips) != 0 {
 		t.Fatalf("should fail without moving toward the bag: %v moves=%v grips=%v", resp, rig.moves, rig.grips)
 	}
@@ -251,7 +233,7 @@ func TestPickSnackRotatesWhenDescendIsRefused(t *testing.T) {
 	rig.refuse = func(p r3.Vector, a graspAngle) bool {
 		return p.Z == 80 && a.rotationDeg == 0 // bag 1's descend hits the wall unrotated
 	}
-	resp, _ := rig.s.DoCommand(context.Background(), map[string]interface{}{"pick_snack": true})
+	resp, _ := rig.p.DoCommand(context.Background(), map[string]interface{}{"pick_snack": true})
 	if resp["pick_snack"] != "complete" || resp["bag"] != 1 || resp["rotation_deg"] != 90.0 {
 		t.Fatalf("should grab bag 1 rotated 90: %v", resp)
 	}
@@ -281,7 +263,7 @@ func TestPickSnackRotatesWhenDescendIsRefused(t *testing.T) {
 func TestPickSnackMovesToNextBagWhenBothRotationsFail(t *testing.T) {
 	rig := newPickRig(t, twoBags())
 	rig.refuse = func(p r3.Vector, a graspAngle) bool { return p.Z == 80 } // bag 1 unreachable
-	resp, _ := rig.s.DoCommand(context.Background(), map[string]interface{}{"pick_snack": true})
+	resp, _ := rig.p.DoCommand(context.Background(), map[string]interface{}{"pick_snack": true})
 	if resp["pick_snack"] != "complete" || resp["bag"] != 2 || resp["rotation_deg"] != 0.0 {
 		t.Fatalf("should grab bag 2: %v", resp)
 	}
@@ -296,7 +278,7 @@ func TestPickSnackMovesToNextBagWhenBothRotationsFail(t *testing.T) {
 func TestPickSnackReportsAttemptsWhenNothingIsReachable(t *testing.T) {
 	rig := newPickRig(t, twoBags())
 	rig.refuse = func(p r3.Vector, a graspAngle) bool { return p.Z < 100 } // every descend
-	resp, _ := rig.s.DoCommand(context.Background(), map[string]interface{}{"pick_snack": true})
+	resp, _ := rig.p.DoCommand(context.Background(), map[string]interface{}{"pick_snack": true})
 	if resp["pick_snack"] != "failed" || resp["error"] == nil {
 		t.Fatalf("should fail: %v", resp)
 	}
@@ -311,7 +293,7 @@ func TestPickSnackReportsAttemptsWhenNothingIsReachable(t *testing.T) {
 func TestPickSnackMaxBags(t *testing.T) {
 	rig := newPickRig(t, twoBags())
 	rig.refuse = func(p r3.Vector, a graspAngle) bool { return p.Z == 80 }
-	resp, _ := rig.s.DoCommand(context.Background(), map[string]interface{}{"pick_snack": true, "max_bags": 1.0})
+	resp, _ := rig.p.DoCommand(context.Background(), map[string]interface{}{"pick_snack": true, "max_bags": 1.0})
 	if resp["pick_snack"] != "failed" || resp["plausible"] != 1 {
 		t.Fatalf("should only try bag 1: %v", resp)
 	}
@@ -320,7 +302,7 @@ func TestPickSnackMaxBags(t *testing.T) {
 func TestPickSnackHoverOnlyRotatesWhenHoverIsRefused(t *testing.T) {
 	rig := newPickRig(t, twoBags())
 	rig.refuse = func(p r3.Vector, a graspAngle) bool { return a.rotationDeg == 0 }
-	resp, _ := rig.s.DoCommand(context.Background(), map[string]interface{}{"pick_snack": true, "hover_only": true})
+	resp, _ := rig.p.DoCommand(context.Background(), map[string]interface{}{"pick_snack": true, "hover_only": true})
 	if resp["pick_snack"] != "hovering" || resp["bag"] != 1 || resp["rotation_deg"] != 90.0 {
 		t.Fatalf("should hover over bag 1 rotated 90: %v", resp)
 	}
@@ -346,7 +328,7 @@ func isHover(p r3.Vector) bool { return p.Z > 200 }
 func TestPickSnackTiltsTheHoverOnlyAfterEveryRotationStraightDown(t *testing.T) {
 	rig := newPickRig(t, twoBags())
 	rig.refuse = func(p r3.Vector, a graspAngle) bool { return isHover(p) && a.tiltDeg == 0 }
-	resp, _ := rig.s.DoCommand(context.Background(), map[string]interface{}{"pick_snack": true})
+	resp, _ := rig.p.DoCommand(context.Background(), map[string]interface{}{"pick_snack": true})
 	if resp["pick_snack"] != "complete" || resp["bag"] != 1 || resp["rotation_deg"] != 0.0 ||
 		resp["tilt_deg"] != hoverFallbackTiltDeg {
 		t.Fatalf("should grab bag 1 tilted at rotation 0: %v", resp)
@@ -366,7 +348,7 @@ func TestPickSnackTiltsTheHoverOnlyAfterEveryRotationStraightDown(t *testing.T) 
 func TestPickSnackDoesNotTiltAfterARefusedDescend(t *testing.T) {
 	rig := newPickRig(t, twoBags())
 	rig.refuse = func(p r3.Vector, a graspAngle) bool { return p.Z == 80 } // bag 1's descend, every rotation
-	resp, _ := rig.s.DoCommand(context.Background(), map[string]interface{}{"pick_snack": true})
+	resp, _ := rig.p.DoCommand(context.Background(), map[string]interface{}{"pick_snack": true})
 	if resp["pick_snack"] != "complete" || resp["bag"] != 2 {
 		t.Fatalf("should move on to bag 2: %v", resp)
 	}
@@ -385,7 +367,7 @@ func TestPickSnackDoesNotTiltAfterARefusedDescend(t *testing.T) {
 func TestPickSnackTriesTiltedHoversBeforeTheNextBag(t *testing.T) {
 	rig := newPickRig(t, twoBags())
 	rig.refuse = func(p r3.Vector, a graspAngle) bool { return math.Abs(p.Z-220) < 1 } // bag 1's hover, every angle
-	resp, _ := rig.s.DoCommand(context.Background(), map[string]interface{}{"pick_snack": true})
+	resp, _ := rig.p.DoCommand(context.Background(), map[string]interface{}{"pick_snack": true})
 	if resp["pick_snack"] != "complete" || resp["bag"] != 2 || resp["tilt_deg"] != 0.0 {
 		t.Fatalf("should grab bag 2 straight down: %v", resp)
 	}
@@ -419,26 +401,15 @@ func TestToolOrientationLeansWristTowardBinCenter(t *testing.T) {
 func TestPickSnackUsesConfiguredGraspDepth(t *testing.T) {
 	depth := 35.0
 	rig := newPickRig(t, twoBags())
-	rig.s.picker.cfg = restockerPickSettings(Config{GraspDepthMm: &depth})
-	resp, _ := rig.s.DoCommand(context.Background(), map[string]interface{}{"pick_snack": true, "dry_run": true})
+	rig.p.cfg.graspDepthMm = depth
+	resp, _ := rig.p.DoCommand(context.Background(), map[string]interface{}{"pick_snack": true, "dry_run": true})
 	if grasp := resp["grasp_mm"].(map[string]interface{}); grasp["z"] != 100-depth {
 		t.Fatalf("grasp should use the configured depth: %v", grasp)
 	}
-	resp, _ = rig.s.DoCommand(context.Background(), map[string]interface{}{
+	resp, _ = rig.p.DoCommand(context.Background(), map[string]interface{}{
 		"pick_snack": true, "dry_run": true, "grasp_depth_mm": 10.0,
 	})
 	if grasp := resp["grasp_mm"].(map[string]interface{}); grasp["z"] != 90.0 {
 		t.Fatalf("the DoCommand field should override the configured depth: %v", grasp)
-	}
-}
-
-func TestConfigRejectsNegativeGraspDepth(t *testing.T) {
-	depth := -5.0
-	if _, _, err := (Config{GraspDepthMm: &depth}).Validate("code-1"); err == nil {
-		t.Fatal("negative grasp_depth_mm should be rejected")
-	}
-	zero := 0.0
-	if _, _, err := (Config{GraspDepthMm: &zero}).Validate("code-1"); err != nil {
-		t.Fatalf("grasp_depth_mm 0 should be allowed: %v", err)
 	}
 }

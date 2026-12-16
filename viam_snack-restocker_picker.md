@@ -53,11 +53,9 @@ With `fallback_to_fixed`, a vision pick that finds no bag it can reach runs the 
 
 Segments must also be in the `world` frame and have a largest side of 40 to 400 mm.
 
-The `restocker` model's built-in picker uses the xArm station's values: `gripper`, `sam3-vision`, `builtin`, `gripper-tcp`, view pose `restock-1-find`, `rim_z_mm` 360, the `bin` obstacle's footprint as `bin_bounds_mm`, and `{"set": 850}` / `{"set": 30}`.
-
 ## Fixed pick and fallback
 
-For the xArm station, with the poses the old restocker used:
+For the xArm station:
 
 ```json
 {
@@ -112,17 +110,86 @@ Per-call options override the attributes for that call only:
 | `hover_only` | Vision: stop at the first hover point it can reach, with the gripper open. Fixed: stop at the find pose with the gripper open. |
 | `approach_mm`, `grasp_depth_mm`, `hover_above_rim_mm`, `max_bags` | Same as the attributes. |
 
-A fixed pick returns `status`, `pick_snack`, `mode: "fixed"`, `poses`, `steps` and `steps_completed`. A vision pick's result has the same fields as the restocker's `pick_snack` (`bag`, `label`, `confidence`, `center_mm`, `hover_mm`, `grasp_mm`, `attempts`, `steps`, …), and the outcome under both `status` and `pick_snack`: `planned`, `hovering`, `complete` or `failed`. A failed pick is reported in the result, not as an error.
+Test in this order: `dry_run`, then `hover_only`, then a full pick.
+
+#### The vision pick
+
+1. Go to `view_pose`, if set, so the camera sees the bin.
+2. Ask the vision service for point clouds, which come back highest confidence first, and keep the ones that are plausible bags in the bin: in the `world` frame, center inside `bin_bounds_mm` (if set), largest side 40 to 400 mm. Segments that fail come from bad depth readings, such as far-away background pixels inside a mask; they are skipped and counted in `rejected`. If none pass, the pick fails (or falls back) without moving toward a bag.
+3. Open the gripper.
+4. For each plausible bag, most confident first (up to `max_bags`), and for each rotation in `gripper_rotations_deg`:
+   1. Move `tcp_frame`, pointing straight down, to the hover point: `approach_mm` above the top of the bag, but no higher than `hover_above_rim_mm` above `rim_z_mm`, and always at least 30 mm above the bag.
+   2. Descend in a straight line to `grasp_depth_mm` below the top of the bag.
+
+   If the motion planner refuses the hover or the descend, for example because the open claws would hit a bin wall, the refusal is recorded in `attempts` and it tries the next rotation, then the next bag. After every rotation straight down, each rotation whose **hover** was refused is retried tilted `hover_fallback_tilt_deg` off vertical, leaning the wrist toward the bin center. A refused descend is never retried tilted.
+5. Once at a bag: close the gripper, then lift straight back up to the hover point. A failure here is not retried, and never falls back.
+
+The arm stays at the hover point holding the bag.
+
+#### Results
+
+A vision pick that succeeds:
+
+```json
+{
+  "status": "complete",
+  "pick_snack": "complete",
+  "bag": 1,
+  "label": "snack bag",
+  "confidence": 0.93,
+  "rotation_deg": 90,
+  "tilt_deg": 0,
+  "candidates": 27,
+  "rejected": 4,
+  "plausible": 3,
+  "center_mm": { "x": 121, "y": -419, "z": 181 },
+  "top_z_mm": 264,
+  "hover_mm": { "x": 121, "y": -419, "z": 384 },
+  "grasp_mm": { "x": 121, "y": -419, "z": 244 },
+  "attempts": [
+    { "bag": 1, "confidence": 0.93, "center_mm": { "x": 121, "y": -419, "z": 181 },
+      "rotation_deg": 0, "tilt_deg": 0, "stage": "descend", "error": "descend to snack: ... violation between bin:bin-left and gripper:claws ..." }
+  ],
+  "steps": ["..."],
+  "steps_completed": 8
+}
+```
+
+- `bag` is the rank of the bag grabbed among the plausible bags (1 = most confident). `rotation_deg` and `tilt_deg` are the gripper rotation and tilt it used.
+- `candidates` is the number of segments, `rejected` how many failed the plausibility checks, and `plausible` how many bags it would try (at most `max_bags`).
+- `attempts` lists every refused hover or descend.
+
+A fixed pick returns `status`, `pick_snack`, `mode: "fixed"`, `poses`, `steps` and `steps_completed`.
+
+The outcome is under both `status` and `pick_snack`: `planned` (dry run), `hovering` (`hover_only`), `complete` or `failed`. A failed pick is reported in the result as `{"status": "failed", "pick_snack": "failed", "error": "<reason>"}`, with `attempts` when it got as far as trying bags, not as an error. The gripper is left open at the last pose reached.
 
 A `pick` sent while another is running fails with an error and does not disturb the running pick.
 
 ### `status`
 
-Live status of the current or last pick, with its event history. `get_pick_status` is an alias. Same shape as the restocker's [`get_pick_status`](README.md#get_pick_status), except that `moving_to_view` only appears when `view_pose` is set. A fixed pick's phases are `fixed_find`, `fixed_reach`, `gripping` and `lifting`, and a fallback adds `fallback_fixed` before them.
+Live status of the current or last pick, with its event history. `get_pick_status` is an alias. It answers while a pick is still moving the arm, so you can poll it to see the target before the arm reaches it and each refused move as it happens.
 
 ```json
 { "status": true }
 ```
+
+```json
+{
+  "run": 3,
+  "command": "pick",
+  "running": true,
+  "phase": "hovering",
+  "message": "moving above bag 2 (0.95) at rotation 0 tilt 0",
+  "seconds_in_phase": 1.4,
+  "candidates": 28, "plausible": 22, "rejected": 6, "trying": 3,
+  "target": { "bag": 2, "segment": 2, "confidence": 0.95, "center_mm": { "x": 250, "y": -314, "z": 157 }, "top_z_mm": 190, "rotation_deg": 0, "tilt_deg": 0, "label": "snack bag" },
+  "attempts": 2,
+  "last_refusal": { "bag": 1, "rotation_deg": 90, "tilt_deg": 0, "stage": "hover", "error": "..." },
+  "events": [{ "at": "2026-11-19T19:02:11.4Z", "phase": "moving_to_view", "message": "moving to restock-1-find" }, "..."]
+}
+```
+
+Vision pick phases, in order: `moving_to_view` (only with `view_pose`), `segmenting`, `targets_found` (or `no_target`), then per try `hovering`, `descending`, `hover_refused` / `descend_refused`, `gripping`, `lifting`. A fixed pick's are `fixed_find`, `fixed_reach`, `gripping` and `lifting`, and a fallback adds `fallback_fixed` (with `fallback_reason`) before them. The run ends in its final status (`complete`, `planned`, `hovering`, `failed`) with `running: false`, and the snapshot fields (`snapshot_binary_data_id` or `snapshot_error`) once uploaded. `events` keeps the last 50 phase changes. A new run replaces the previous one's status.
 
 ### `stop`
 
@@ -136,6 +203,6 @@ Returns `{"stop": true, "stopped": true}`, or `"stopped": false` if no pick was 
 
 ## Following a pick
 
-Point a `viam:snack-restocker:pick-status` sensor at it with `{"picker": "picker"}`.
+Point a [`viam:snack-restocker:pick-status`](README.md#pick-status-sensor) sensor at it with `{"picker": "picker"}`.
 
-Per-pick snapshots are uploaded to Viam data exactly as for the restocker: tagged `pick_snack` and `pick_snack_<status>`, under this service's name.
+After each vision pick, the picker asks the vision service to `render_pick` the bags it saw, with the one it grabbed highlighted, and uploads the image to Viam data tagged `pick_snack` and `pick_snack_<status>`, under this service's name. A failed upload is reported as `snapshot_error` and never fails the pick.
