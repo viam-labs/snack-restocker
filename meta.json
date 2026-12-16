@@ -3,7 +3,7 @@
   "module_id": "viam:snack-restocker",
   "visibility": "public",
   "url": "https://github.com/viam-labs/snack-restocker",
-  "description": "Snack restocking skills: a bin picker (vision-guided, fixed-pose, or vision with a fixed fallback) and a pick status sensor",
+  "description": "Snack restocking: a bin picker (vision, fixed poses, or both) and a pick status sensor",
   "applications": null,
   "markdown_link": "README.md",
   "models": [
