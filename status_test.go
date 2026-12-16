@@ -17,7 +17,7 @@ func phases(report map[string]interface{}) []string {
 
 func TestPickStatusBeforeAnyPick(t *testing.T) {
 	rig := newPickRig(t, twoBags())
-	resp, _ := rig.s.DoCommand(context.Background(), map[string]interface{}{"get_pick_status": true})
+	resp, _ := rig.p.DoCommand(context.Background(), map[string]interface{}{"get_pick_status": true})
 	if resp["phase"] != "none" || resp["running"] != false {
 		t.Fatalf("status: %v", resp)
 	}
@@ -28,10 +28,10 @@ func TestPickStatusIsLiveDuringThePick(t *testing.T) {
 	var seen []map[string]interface{}
 	// The fake planner runs mid-pick, so it can read the status as a poller would.
 	rig.refuse = func(p r3.Vector, a graspAngle) bool {
-		seen = append(seen, rig.s.picker.statusReport(false))
+		seen = append(seen, rig.p.statusReport(false))
 		return p.Z == 80 // bag 1's descend is refused at both rotations
 	}
-	resp, _ := rig.s.DoCommand(context.Background(), map[string]interface{}{"pick_snack": true})
+	resp, _ := rig.p.DoCommand(context.Background(), map[string]interface{}{"pick_snack": true})
 	if resp["pick_snack"] != "complete" || resp["bag"] != 2 {
 		t.Fatalf("pick: %v", resp)
 	}
@@ -55,7 +55,7 @@ func TestPickStatusIsLiveDuringThePick(t *testing.T) {
 		t.Fatalf("refusals should show before the pick ends: %v", bag2)
 	}
 
-	final, _ := rig.s.DoCommand(context.Background(), map[string]interface{}{"get_pick_status": true})
+	final, _ := rig.p.DoCommand(context.Background(), map[string]interface{}{"get_pick_status": true})
 	if final["phase"] != "complete" || final["running"] != false || final["command"] != "pick_snack" {
 		t.Fatalf("final status: %v", final)
 	}
@@ -77,8 +77,8 @@ func TestPickStatusIsLiveDuringThePick(t *testing.T) {
 
 func TestPickStatusWhenNothingIsFound(t *testing.T) {
 	rig := newPickRig(t, map[string]interface{}{"objects": []interface{}{}})
-	rig.s.DoCommand(context.Background(), map[string]interface{}{"pick_snack": true})
-	st := rig.s.picker.statusReport(true)
+	rig.p.DoCommand(context.Background(), map[string]interface{}{"pick_snack": true})
+	st := rig.p.statusReport(true)
 	if st["phase"] != "failed" || st["running"] != false || st["message"] != "no snack bags found" {
 		t.Fatalf("status: %v", st)
 	}
@@ -90,36 +90,19 @@ func TestPickStatusWhenNothingIsFound(t *testing.T) {
 func TestPickStatusNewRunClearsTheOldOne(t *testing.T) {
 	rig := newPickRig(t, twoBags())
 	rig.refuse = func(p r3.Vector, a graspAngle) bool { return p.Z < 100 }
-	rig.s.DoCommand(context.Background(), map[string]interface{}{"pick_snack": true})
+	rig.p.DoCommand(context.Background(), map[string]interface{}{"pick_snack": true})
 	rig.refuse = nil
-	rig.s.DoCommand(context.Background(), map[string]interface{}{"pick_snack": true, "dry_run": true})
-	st := rig.s.picker.statusReport(true)
+	rig.p.DoCommand(context.Background(), map[string]interface{}{"pick_snack": true, "dry_run": true})
+	st := rig.p.statusReport(true)
 	if st["run"] != 2 || st["phase"] != "planned" || st["attempts"] != 0 || st["last_refusal"] != nil {
 		t.Fatalf("second run should not carry the first run's failures: %v", st)
 	}
 }
 
-func TestPickAndPlaceStatusTracksRounds(t *testing.T) {
-	rig := withPlacePoses(newPickRig(t, twoBags()))
-	rig.s.DoCommand(context.Background(), map[string]interface{}{"pick_and_place": true})
-	st := rig.s.picker.statusReport(true)
-	if st["command"] != "pick_and_place" || st["phase"] != "complete" || st["rounds_completed"] != 2 || st["round"] != 2 {
-		t.Fatalf("status: %v", st)
-	}
-	got := phases(st)
-	count := map[string]int{}
-	for _, p := range got {
-		count[p]++
-	}
-	if count["placing"] != 4 || count["dropping"] != 2 || count["round_complete"] != 2 || count["lifting"] != 2 {
-		t.Fatalf("events: %v", got)
-	}
-}
-
 func TestPickStatusSensorReadings(t *testing.T) {
 	rig := newPickRig(t, twoBags())
-	rig.s.DoCommand(context.Background(), map[string]interface{}{"pick_snack": true, "dry_run": true})
-	sensor := &pickStatusSensor{restocker: rig.s}
+	rig.p.DoCommand(context.Background(), map[string]interface{}{"pick_snack": true, "dry_run": true})
+	sensor := &pickStatusSensor{svc: rig.p}
 	readings, err := sensor.Readings(context.Background(), nil)
 	if err != nil {
 		t.Fatal(err)
@@ -132,12 +115,14 @@ func TestPickStatusSensorReadings(t *testing.T) {
 	}
 }
 
-func TestPickStatusConfigNeedsRestocker(t *testing.T) {
+func TestPickStatusConfigNeedsPicker(t *testing.T) {
 	if _, _, err := (&PickStatusConfig{}).Validate("path"); err == nil {
-		t.Fatal("missing restocker should be an error")
+		t.Fatal("missing picker should be an error")
 	}
-	deps, _, err := (&PickStatusConfig{Restocker: "code-1"}).Validate("path")
-	if err != nil || len(deps) != 1 || deps[0] != "code-1" {
-		t.Fatalf("deps=%v err=%v", deps, err)
+	for _, conf := range []*PickStatusConfig{{Picker: "picker"}, {Restocker: "picker"}} {
+		deps, _, err := conf.Validate("path")
+		if err != nil || len(deps) != 1 || deps[0] != "picker" {
+			t.Fatalf("%+v: deps=%v err=%v", conf, deps, err)
+		}
 	}
 }

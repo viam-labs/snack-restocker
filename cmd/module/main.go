@@ -10,7 +10,6 @@ import (
 
 func main() {
 	module.ModularMain(
-		resource.APIModel{API: generic.API, Model: snackrestocker.Restocker},
 		resource.APIModel{API: generic.API, Model: snackrestocker.Picker},
 		resource.APIModel{API: sensor.API, Model: snackrestocker.PickStatus},
 	)

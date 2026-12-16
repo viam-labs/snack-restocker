@@ -37,8 +37,8 @@ func newSnapshotRig(t *testing.T, sam3Resp map[string]interface{}, uploadErr err
 		t.Fatalf("unexpected sam3 command: %v", cmd)
 		return nil, nil
 	}
-	rig.s.picker.vision = v
-	rig.s.picker.uploadSnapshot = func(ctx context.Context, jpeg []byte, tags []string) (string, error) {
+	rig.p.vision = v
+	rig.p.uploadSnapshot = func(ctx context.Context, jpeg []byte, tags []string) (string, error) {
 		rig.uploads = append(rig.uploads, tags)
 		rig.jpegs = append(rig.jpegs, jpeg)
 		if uploadErr != nil {
@@ -63,7 +63,7 @@ func (r *snapshotRig) onlyRender(t *testing.T) map[string]interface{} {
 func TestPickSnapshotHighlightsTheBagActuallyGrabbed(t *testing.T) {
 	rig := newSnapshotRig(t, twoBags(), nil)
 	rig.refuse = func(p r3.Vector, a graspAngle) bool { return p.Z == 80 } // bag 1 unreachable
-	resp, _ := rig.s.DoCommand(context.Background(), map[string]interface{}{"pick_snack": true})
+	resp, _ := rig.p.DoCommand(context.Background(), map[string]interface{}{"pick_snack": true})
 	if resp["pick_snack"] != "complete" || resp["bag"] != 2 {
 		t.Fatalf("pick: %v", resp)
 	}
@@ -94,7 +94,7 @@ func TestPickSnapshotHighlightsTheBagActuallyGrabbed(t *testing.T) {
 
 func TestPickSnapshotDryRun(t *testing.T) {
 	rig := newSnapshotRig(t, twoBags(), nil)
-	resp, _ := rig.s.DoCommand(context.Background(), map[string]interface{}{"pick_snack": true, "dry_run": true})
+	resp, _ := rig.p.DoCommand(context.Background(), map[string]interface{}{"pick_snack": true, "dry_run": true})
 	if resp["pick_snack"] != "planned" {
 		t.Fatalf("dry run: %v", resp)
 	}
@@ -111,7 +111,7 @@ func TestPickSnapshotWhenNoSegmentIsPlausible(t *testing.T) {
 	outsideBin := segment(0.93, r3.Vector{X: 357, Y: -1539, Z: -887}, r3.Vector{X: 360, Y: 245, Z: 152})
 	fragment := segment(0.92, r3.Vector{X: 399, Y: -297, Z: 57}, r3.Vector{X: 6, Y: 7, Z: 4})
 	rig := newSnapshotRig(t, map[string]interface{}{"objects": []interface{}{outsideBin, fragment}}, nil)
-	resp, _ := rig.s.DoCommand(context.Background(), map[string]interface{}{"pick_snack": true})
+	resp, _ := rig.p.DoCommand(context.Background(), map[string]interface{}{"pick_snack": true})
 	if resp["pick_snack"] != "failed" {
 		t.Fatalf("pick: %v", resp)
 	}
@@ -130,7 +130,7 @@ func TestPickSnapshotWhenNoSegmentIsPlausible(t *testing.T) {
 
 func TestPickSnapshotMarksBagsBeyondMaxBags(t *testing.T) {
 	rig := newSnapshotRig(t, twoBags(), nil)
-	rig.s.DoCommand(context.Background(), map[string]interface{}{"pick_snack": true, "dry_run": true, "max_bags": 1.0})
+	rig.p.DoCommand(context.Background(), map[string]interface{}{"pick_snack": true, "dry_run": true, "max_bags": 1.0})
 	notes := rig.onlyRender(t)["notes"].(map[string]interface{})
 	if notes["0"] != "TARGET bag 1" || notes["1"] != "not tried (max_bags)" {
 		t.Fatalf("notes: %v", notes)
@@ -139,7 +139,7 @@ func TestPickSnapshotMarksBagsBeyondMaxBags(t *testing.T) {
 
 func TestPickSnapshotUploadFailureDoesNotFailThePick(t *testing.T) {
 	rig := newSnapshotRig(t, twoBags(), errors.New("permission denied"))
-	resp, _ := rig.s.DoCommand(context.Background(), map[string]interface{}{"pick_snack": true})
+	resp, _ := rig.p.DoCommand(context.Background(), map[string]interface{}{"pick_snack": true})
 	if resp["pick_snack"] != "complete" {
 		t.Fatalf("pick: %v", resp)
 	}
@@ -148,22 +148,10 @@ func TestPickSnapshotUploadFailureDoesNotFailThePick(t *testing.T) {
 	}
 }
 
-func TestPickSnapshotOnEveryPickAndPlaceRound(t *testing.T) {
-	rig := newSnapshotRig(t, twoBags(), nil)
-	withPlacePoses(rig.pickRig)
-	resp, _ := rig.s.DoCommand(context.Background(), map[string]interface{}{"pick_and_place": true})
-	if resp["pick_and_place"] != "complete" {
-		t.Fatalf("pick_and_place: %v", resp)
-	}
-	if len(rig.uploads) != defaultPlaceRounds {
-		t.Fatalf("want a snapshot per round, got %v", rig.uploads)
-	}
-}
-
 func TestPickSnapshotBagGrabbedAfterARefusedRotationIsNotFailed(t *testing.T) {
 	rig := newSnapshotRig(t, twoBags(), nil)
 	rig.refuse = func(p r3.Vector, a graspAngle) bool { return p.Z == 80 && a.rotationDeg == 0 }
-	resp, _ := rig.s.DoCommand(context.Background(), map[string]interface{}{"pick_snack": true})
+	resp, _ := rig.p.DoCommand(context.Background(), map[string]interface{}{"pick_snack": true})
 	if resp["pick_snack"] != "complete" || resp["bag"] != 1 {
 		t.Fatalf("pick: %v", resp)
 	}
@@ -179,7 +167,7 @@ func TestPickSnapshotBagGrabbedAfterARefusedRotationIsNotFailed(t *testing.T) {
 func TestPickSnapshotAllTriedBagsFailed(t *testing.T) {
 	rig := newSnapshotRig(t, twoBags(), nil)
 	rig.refuse = func(p r3.Vector, a graspAngle) bool { return p.Z > 150 } // every hover
-	resp, _ := rig.s.DoCommand(context.Background(), map[string]interface{}{"pick_snack": true})
+	resp, _ := rig.p.DoCommand(context.Background(), map[string]interface{}{"pick_snack": true})
 	if resp["pick_snack"] != "failed" {
 		t.Fatalf("pick: %v", resp)
 	}

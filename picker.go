@@ -36,7 +36,7 @@ func init() {
 	)
 }
 
-// Defaults for the picker model. The restocker model uses the same values.
+// Defaults for the picker model.
 const (
 	defaultMotionName           = "builtin"
 	defaultApproachMm           = 120.0 // hover height above the top of the bag
@@ -274,8 +274,8 @@ func (ps pickSettings) withOverrides(cmd map[string]interface{}) pickSettings {
 	return ps
 }
 
-// picker runs picks. It knows nothing about the restock state machine or the
-// restocker's pose switches; the restocker model builds one internally.
+// picker runs picks: the vision pick, the fixed pick, or the first falling
+// back to the second. Placing the bag is the restock coordinator's job.
 type picker struct {
 	resource.AlwaysRebuild
 
@@ -284,8 +284,8 @@ type picker struct {
 	cfg    pickSettings
 
 	gripper  gripper.Gripper
-	vision   vision.Service      // nil only inside a restocker without sam3-vision
-	motion   motion.Service      // nil only inside a restocker without builtin motion
+	vision   vision.Service      // nil on a fixed-only picker
+	motion   motion.Service      // nil on a fixed-only picker
 	viewPose toggleswitch.Switch // nil: segment from the current pose
 	// The fixed pick's find, reach and lift switches; nil without fixed_pick_poses.
 	fixedPoses []toggleswitch.Switch
