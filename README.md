@@ -6,7 +6,7 @@ Drives an arm and gripper through a full snack restock: open the drawer, pick up
 
 This module provides the following model(s):
 
-- [`viam:snack-restocker:picker`](viam_snack-restocker_picker.md) - Generic service that picks one snack bag from a bin with a segmenting vision service. It needs only a gripper, the vision service, a motion service and a tool frame; every robot-specific value is an attribute. Use this one on a new robot.
+- [`viam:snack-restocker:picker`](viam_snack-restocker_picker.md) - Generic service that picks one snack bag from a bin with a segmenting vision service. It needs only a gripper, the vision service, a motion service and a tool frame; every robot-specific value is an attribute. It can also run a fixed-pose pick with no vision, on its own or as a fallback when the vision pick finds no reachable bag. Use this one on a new robot.
 - [`viam:snack-restocker:restocker`](viam_snack-restocker_restocker.md) - Generic service that runs the xArm station's restock sequence and exposes its state machine through DoCommand. Its `pick_snack` runs a built-in picker with the station's fixed values. The rest of this page describes this model.
 - `viam:snack-restocker:pick-status` - Sensor whose readings are a picker's or restocker's live pick status (see [`get_pick_status`](#get_pick_status)).
 

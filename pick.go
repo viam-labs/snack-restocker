@@ -251,8 +251,8 @@ func (p *picker) moveTCP(
 // configured settings. Callers hold the run lock (see begin).
 func (p *picker) runPick(ctx context.Context, cmd map[string]interface{}) (map[string]interface{}, error) {
 	if p.vision == nil || p.motion == nil {
-		return nil, fmt.Errorf("pick_snack needs the '%s' vision service and '%s' motion service on the machine",
-			p.cfg.visionName, p.cfg.motionName)
+		return nil, noBagError{fmt.Errorf("pick_snack needs the '%s' vision service and '%s' motion service on the machine",
+			p.cfg.visionName, p.cfg.motionName)}
 	}
 	opts := p.cfg.withOverrides(cmd)
 	dryRun, _ := cmd["dry_run"].(bool)
@@ -282,7 +282,7 @@ func (p *picker) runPick(ctx context.Context, cmd map[string]interface{}) (map[s
 	if err != nil {
 		p.statusEvent("no_target", err.Error(), nil)
 		p.recordPick(ctx, scan, nil, "failed", nil)
-		return nil, err
+		return nil, noBagError{err}
 	}
 	targets, total := scan.targets, scan.total
 	rejected := total - len(targets)

@@ -30,8 +30,12 @@ type standaloneRig struct {
 	moves      []r3.Vector
 	components []string
 	grips      []interface{}
+	// visited lists the fixed-pose switches moved to, in order.
+	visited []string
 	// move, if set, runs inside the fake planner before the move is accepted.
 	move func(ctx context.Context) error
+	// grab, if set, is the error the gripper's Grab returns.
+	grab error
 }
 
 func newStandaloneRig(t *testing.T, conf *PickerConfig, sam3Resp map[string]interface{}) *standaloneRig {
@@ -44,7 +48,7 @@ func newStandaloneRig(t *testing.T, conf *PickerConfig, sam3Resp map[string]inte
 	}
 	g.GrabFunc = func(ctx context.Context, extra map[string]interface{}) (bool, error) {
 		rig.grips = append(rig.grips, "grab")
-		return true, nil
+		return rig.grab == nil, rig.grab
 	}
 	g.DoFunc = func(ctx context.Context, cmd map[string]interface{}) (map[string]interface{}, error) {
 		rig.grips = append(rig.grips, cmd)
@@ -70,9 +74,23 @@ func newStandaloneRig(t *testing.T, conf *PickerConfig, sam3Resp map[string]inte
 	}
 	deps := resource.Dependencies{
 		gripper.Named(conf.Gripper):         g,
-		vision.Named(conf.Vision):           v,
-		motion.Named(conf.motionName()):     m,
 		generic.Named("unrelated-resource"): inject.NewGenericService("unrelated-resource"),
+	}
+	if conf.Vision != "" {
+		deps[vision.Named(conf.Vision)] = v
+		deps[motion.Named(conf.motionName())] = m
+	}
+	for _, name := range conf.FixedPickPoses {
+		name := name
+		sw := inject.NewSwitch(name)
+		sw.SetPositionFunc = func(ctx context.Context, position uint32, extra map[string]interface{}) error {
+			if position != goToSavedPose {
+				t.Fatalf("%s: SetPosition(%d), want %d", name, position, goToSavedPose)
+			}
+			rig.visited = append(rig.visited, name)
+			return nil
+		}
+		deps[toggleswitch.Named(name)] = sw
 	}
 	if conf.StepDelayMs == nil {
 		conf.StepDelayMs = f64(0)
