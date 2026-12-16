@@ -37,8 +37,8 @@ func newSnapshotRig(t *testing.T, sam3Resp map[string]interface{}, uploadErr err
 		t.Fatalf("unexpected sam3 command: %v", cmd)
 		return nil, nil
 	}
-	rig.s.vision = v
-	rig.s.uploadSnapshot = func(ctx context.Context, jpeg []byte, tags []string) (string, error) {
+	rig.s.picker.vision = v
+	rig.s.picker.uploadSnapshot = func(ctx context.Context, jpeg []byte, tags []string) (string, error) {
 		rig.uploads = append(rig.uploads, tags)
 		rig.jpegs = append(rig.jpegs, jpeg)
 		if uploadErr != nil {

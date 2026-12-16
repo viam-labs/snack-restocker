@@ -13,50 +13,38 @@ import (
 	"go.viam.com/rdk/spatialmath"
 )
 
-// Vision-guided pick: a standalone DoCommand, separate from the restock
-// sequence. It looks at the bin from restock-1-find, asks the SAM3 segmenter
-// for the highest-confidence snack bag, and grabs it from above.
-
-// Optional dependencies used only by pick_snack.
-const (
-	sam3VisionName = "sam3-vision"
-	motionName     = "builtin"
-)
-
-// Frame moved by the motion planner: the gripper's tool center point.
-const tcpFrame = "gripper-tcp"
-
-// Pose the camera looks at the bin from before segmenting.
-const pickViewSwitch = "restock-1-find"
-
-// Defaults, overridable per call.
-const (
-	defaultApproachMm      = 120.0 // hover height above the top of the bag
-	defaultGraspDepthMm    = 20.0  // how far below the top of the bag to close
-	defaultHoverAboveRimMm = 50.0  // highest hover, above the bin rim
-)
-
-// Top of the "bin" obstacle walls: its center z (170) plus half its height (380).
-const binRimZ = 360.0
+// Vision-guided pick: look at the bin, ask the vision service for the
+// highest-confidence snack bag, and grab it from above. Every robot-specific
+// value comes from pickSettings (see picker.go).
 
 // A capped hover still stays this far above the top of the bag.
 const minApproachMm = 30.0
 
-// hoverHeight is approachMm above the bag, capped near the bin rim: a high hover
-// far from the arm base has no straight-down IK solution on the xArm6.
-func hoverHeight(topZ, approachMm, aboveRimMm float64) float64 {
-	capped := math.Max(binRimZ+aboveRimMm, topZ+minApproachMm)
+// hoverHeight is approachMm above the bag, capped near the bin rim when rimZ is
+// set: a high hover far from the arm base has no straight-down IK solution on
+// the xArm6. With no rimZ the hover is always approachMm above the bag.
+func hoverHeight(topZ, approachMm, aboveRimMm float64, rimZ *float64) float64 {
+	if rimZ == nil {
+		return topZ + approachMm
+	}
+	capped := math.Max(*rimZ+aboveRimMm, topZ+minApproachMm)
 	return math.Min(topZ+approachMm, capped)
 }
 
-// Where a real snack bag can be: inside the footprint of the "bin" obstacle
-// (centered at (250, -439), 555 x 355 mm) and between the table and the top
-// of the bin. Segments outside it come from bad depth readings, such as
-// far-away background pixels in a mask.
-var (
-	binMin = r3.Vector{X: 250 - 555.0/2, Y: -439 - 355.0/2, Z: -50}
-	binMax = r3.Vector{X: 250 + 555.0/2, Y: -439 + 355.0/2, Z: 450}
-)
+// binBounds is the box a real snack bag can be in, in the world frame.
+// Segments outside it come from bad depth readings, such as far-away
+// background pixels in a mask.
+type binBounds struct {
+	min, max r3.Vector
+}
+
+func (b *binBounds) contains(p r3.Vector) bool {
+	return p.X >= b.min.X && p.X <= b.max.X && p.Y >= b.min.Y && p.Y <= b.max.Y && p.Z >= b.min.Z && p.Z <= b.max.Z
+}
+
+func (b *binBounds) center() r3.Vector {
+	return b.min.Add(b.max).Mul(0.5)
+}
 
 // Largest side of a plausible snack bag, in mm. Smaller segments are
 // fragments; larger ones include points that are not on the bag.
@@ -65,30 +53,19 @@ const (
 	maxBagSizeMm = 400.0
 )
 
-// Gripper rotations about the vertical to try for each bag, in degrees. 90
-// turns the claws parallel to a bin wall the bag is lying against.
-var gripperRotations = []float64{0, 90}
-
-// Tilt off vertical, in degrees, retried only for a rotation whose
-// straight-down hover was refused, after every rotation is tried straight down.
-const hoverFallbackTiltDeg = 15.0
-
 // graspAngle is one way to come at a bag.
 type graspAngle struct {
 	rotationDeg float64
 	tiltDeg     float64
 }
 
-func straightDownAngles() []graspAngle {
-	angles := make([]graspAngle, 0, len(gripperRotations))
-	for _, rot := range gripperRotations {
+func straightDownAngles(rotations []float64) []graspAngle {
+	angles := make([]graspAngle, 0, len(rotations))
+	for _, rot := range rotations {
 		angles = append(angles, graspAngle{rotationDeg: rot})
 	}
 	return angles
 }
-
-// How many plausible bags to try before giving up, by default.
-const defaultMaxBags = 3
 
 // Straight-line tolerance for the descend and lift moves.
 var straightDown = &motionplan.Constraints{
@@ -106,22 +83,26 @@ type snackTarget struct {
 }
 
 // toolOrientation points the tool down (-Z in world), rotated about the
-// vertical, and tilted off vertical in the direction of tiltDirection(p).
-func toolOrientation(p r3.Vector, a graspAngle) *spatialmath.OrientationVectorDegrees {
+// vertical, and tilted off vertical in the direction of tiltDirection(p, bin).
+func toolOrientation(p r3.Vector, a graspAngle, bin *binBounds) *spatialmath.OrientationVectorDegrees {
 	if a.tiltDeg == 0 {
 		return &spatialmath.OrientationVectorDegrees{OZ: -1, Theta: a.rotationDeg}
 	}
-	lean := tiltDirection(p)
+	lean := tiltDirection(p, bin)
 	sin, cos := math.Sincos(a.tiltDeg * math.Pi / 180)
 	return &spatialmath.OrientationVectorDegrees{OX: lean.X * sin, OY: lean.Y * sin, OZ: -cos, Theta: a.rotationDeg}
 }
 
 // tiltDirection is the horizontal unit vector from the bin center to p. Tilting
 // the tool that way leans the wrist toward the bin center: off the nearest wall,
-// and toward the arm base for bags on the far side.
-func tiltDirection(p r3.Vector) r3.Vector {
-	binCenter := binMin.Add(binMax).Mul(0.5)
-	for _, from := range []r3.Vector{binCenter, {}} {
+// and toward the arm base for bags on the far side. With no bin bounds it
+// leans away from the world origin, which is usually the arm base.
+func tiltDirection(p r3.Vector, bin *binBounds) r3.Vector {
+	froms := []r3.Vector{{}}
+	if bin != nil {
+		froms = []r3.Vector{bin.center(), {}}
+	}
+	for _, from := range froms {
 		d := r3.Vector{X: p.X - from.X, Y: p.Y - from.Y}
 		if d.Norm() > 10 {
 			return d.Normalize()
@@ -130,8 +111,8 @@ func tiltDirection(p r3.Vector) r3.Vector {
 	return r3.Vector{X: 1}
 }
 
-func toolPose(p r3.Vector, a graspAngle) *referenceframe.PoseInFrame {
-	return referenceframe.NewPoseInFrame(referenceframe.World, spatialmath.NewPose(p, toolOrientation(p, a)))
+func toolPose(p r3.Vector, a graspAngle, bin *binBounds) *referenceframe.PoseInFrame {
+	return referenceframe.NewPoseInFrame(referenceframe.World, spatialmath.NewPose(p, toolOrientation(p, a, bin)))
 }
 
 func vec(v r3.Vector) map[string]interface{} {
@@ -151,16 +132,16 @@ type sam3Scan struct {
 	failed map[int]bool
 }
 
-// findSnacks asks sam3-vision for segments (sorted best-first) and returns
+// findSnacks asks the vision service for segments (sorted best-first) and returns
 // the ones that could be a real bag in the bin, in the same order. The scan
 // is returned with the error when there are segments but none is plausible.
-func (s *snackRestockerRestocker) findSnacks(ctx context.Context) (*sam3Scan, error) {
-	resp, err := s.vision.DoCommand(ctx, map[string]interface{}{"command": "get_object_point_clouds"})
+func (p *picker) findSnacks(ctx context.Context) (*sam3Scan, error) {
+	resp, err := p.vision.DoCommand(ctx, map[string]interface{}{"command": "get_object_point_clouds"})
 	if err != nil {
-		return nil, fmt.Errorf("%s get_object_point_clouds: %w", sam3VisionName, err)
+		return nil, fmt.Errorf("%s get_object_point_clouds: %w", p.cfg.visionName, err)
 	}
 	if msg, ok := resp["error"]; ok {
-		return nil, fmt.Errorf("%s: %v", sam3VisionName, msg)
+		return nil, fmt.Errorf("%s: %v", p.cfg.visionName, msg)
 	}
 	objects, _ := resp["objects"].([]interface{})
 	snapshotID, _ := resp["snapshot_id"].(string)
@@ -170,9 +151,9 @@ func (s *snackRestockerRestocker) findSnacks(ctx context.Context) (*sam3Scan, er
 	}
 	var reasons []string
 	for i, raw := range objects {
-		target, reason := parseSnack(raw)
+		target, reason := parseSnack(raw, p.cfg.bin)
 		if target == nil {
-			s.logger.Debugf("pick: skipping segment %d: %s", i, reason)
+			p.logger.Debugf("pick: skipping segment %d: %s", i, reason)
 			reasons = append(reasons, reason)
 			scan.notes[i] = shortReason(reason)
 			continue
@@ -189,8 +170,8 @@ func (s *snackRestockerRestocker) findSnacks(ctx context.Context) (*sam3Scan, er
 }
 
 // parseSnack returns the target for one sam3 segment, or nil and the reason
-// it is not a plausible bag in the bin.
-func parseSnack(raw interface{}) (*snackTarget, string) {
+// it is not a plausible bag in the bin. A nil bin skips the position check.
+func parseSnack(raw interface{}, bin *binBounds) (*snackTarget, string) {
 	obj, ok := raw.(map[string]interface{})
 	if !ok {
 		return nil, fmt.Sprintf("unexpected object %v", raw)
@@ -210,8 +191,7 @@ func parseSnack(raw interface{}) (*snackTarget, string) {
 	if err != nil {
 		return nil, "max_mm: " + err.Error()
 	}
-	if center.X < binMin.X || center.X > binMax.X || center.Y < binMin.Y || center.Y > binMax.Y ||
-		center.Z < binMin.Z || center.Z > binMax.Z {
+	if bin != nil && !bin.contains(center) {
 		return nil, fmt.Sprintf("center (%.0f, %.0f, %.0f) is outside the bin", center.X, center.Y, center.Z)
 	}
 	if size := math.Max(dims.X, math.Max(dims.Y, dims.Z)); size < minBagSizeMm || size > maxBagSizeMm {
@@ -242,57 +222,42 @@ func readVec(v interface{}) (r3.Vector, error) {
 
 // moveTCP plans and runs a move of the gripper TCP to a world pose, pointing
 // down at the given rotation and tilt.
-func (s *snackRestockerRestocker) moveTCP(
-	ctx context.Context, desc string, p r3.Vector, angle graspAngle, constraints *motionplan.Constraints,
+func (p *picker) moveTCP(
+	ctx context.Context, desc string, pt r3.Vector, angle graspAngle, constraints *motionplan.Constraints,
 	step int, steps *[]interface{},
 ) error {
-	s.logger.Infof("pick step %d: %s, moving %s to (%.0f, %.0f, %.0f) mm, rotation %.0f deg, tilt %.0f deg",
-		step, desc, tcpFrame, p.X, p.Y, p.Z, angle.rotationDeg, angle.tiltDeg)
-	if _, err := s.motion.Move(ctx, motion.MoveReq{
-		ComponentName: tcpFrame,
-		Destination:   toolPose(p, angle),
+	tcp := p.cfg.tcpFrame
+	p.logger.Infof("pick step %d: %s, moving %s to (%.0f, %.0f, %.0f) mm, rotation %.0f deg, tilt %.0f deg",
+		step, desc, tcp, pt.X, pt.Y, pt.Z, angle.rotationDeg, angle.tiltDeg)
+	if _, err := p.motion.Move(ctx, motion.MoveReq{
+		ComponentName: tcp,
+		Destination:   toolPose(pt, angle, p.cfg.bin),
 		Constraints:   constraints,
 	}); err != nil {
 		return fmt.Errorf("%s: %w", desc, err)
 	}
-	if err := sleep(ctx, stepDelay); err != nil {
+	if err := sleep(ctx, p.cfg.stepDelay); err != nil {
 		return err
 	}
 	*steps = append(*steps, fmt.Sprintf("%s: %s to (%.0f, %.0f, %.0f) rotation %.0f tilt %.0f",
-		desc, tcpFrame, p.X, p.Y, p.Z, angle.rotationDeg, angle.tiltDeg))
+		desc, tcp, pt.X, pt.Y, pt.Z, angle.rotationDeg, angle.tiltDeg))
 	return nil
 }
 
-// runPick runs pick_snack. It tries the plausible bags best-first, each at
+// runPick runs one pick. It tries the plausible bags best-first, each at
 // every rotation straight down, then tilted where the hover was refused, until
-// one can be reached. dryRun stops after
-// finding the bags; hoverOnly stops above the first bag it can hover over.
-func (s *snackRestockerRestocker) runPick(ctx context.Context, cmd map[string]interface{}) (map[string]interface{}, error) {
-	if s.vision == nil || s.motion == nil {
+// one can be reached. dryRun stops after finding the bags; hoverOnly stops
+// above the first bag it can hover over. Options in cmd override the
+// configured settings. Callers hold the run lock (see begin).
+func (p *picker) runPick(ctx context.Context, cmd map[string]interface{}) (map[string]interface{}, error) {
+	if p.vision == nil || p.motion == nil {
 		return nil, fmt.Errorf("pick_snack needs the '%s' vision service and '%s' motion service on the machine",
-			sam3VisionName, motionName)
+			p.cfg.visionName, p.cfg.motionName)
 	}
+	opts := p.cfg.withOverrides(cmd)
 	dryRun, _ := cmd["dry_run"].(bool)
 	hoverOnly, _ := cmd["hover_only"].(bool)
-	approachMm := defaultApproachMm
-	if v, ok := cmd["approach_mm"].(float64); ok {
-		approachMm = v
-	}
-	graspDepthMm := defaultGraspDepthMm
-	if s.cfg.GraspDepthMm != nil {
-		graspDepthMm = *s.cfg.GraspDepthMm
-	}
-	if v, ok := cmd["grasp_depth_mm"].(float64); ok {
-		graspDepthMm = v
-	}
-	hoverAboveRimMm := defaultHoverAboveRimMm
-	if v, ok := cmd["hover_above_rim_mm"].(float64); ok {
-		hoverAboveRimMm = v
-	}
-	maxBags := defaultMaxBags
-	if v, ok := cmd["max_bags"].(float64); ok && v >= 1 {
-		maxBags = int(v)
-	}
+	approachMm, graspDepthMm, hoverAboveRimMm, maxBags := opts.approachMm, opts.graspDepthMm, opts.hoverAboveRimMm, opts.maxBags
 
 	steps := []interface{}{}
 	step := 0
@@ -301,18 +266,22 @@ func (s *snackRestockerRestocker) runPick(ctx context.Context, cmd map[string]in
 		return step
 	}
 
-	// Look at the bin from the first restock pose.
-	s.statusEvent("moving_to_view", "moving to "+pickViewSwitch, map[string]interface{}{
+	p.statusEvent("", "", map[string]interface{}{
 		"target": nil, "attempts": 0, "last_refusal": nil, "snapshot_binary_data_id": nil, "snapshot_error": nil,
 	})
-	if err := s.goToPose(ctx, pickViewSwitch, next(), &steps); err != nil {
-		return nil, err
+	// Look at the bin from the view pose, if one is configured; otherwise
+	// segment from wherever the arm is.
+	if p.viewPose != nil {
+		p.statusEvent("moving_to_view", "moving to "+p.cfg.viewPoseName, nil)
+		if err := p.goToViewPose(ctx, next(), &steps); err != nil {
+			return nil, err
+		}
 	}
-	s.statusEvent("segmenting", "asking "+sam3VisionName+" for snack bags", nil)
-	scan, err := s.findSnacks(ctx)
+	p.statusEvent("segmenting", "asking "+p.cfg.visionName+" for snack bags", nil)
+	scan, err := p.findSnacks(ctx)
 	if err != nil {
-		s.statusEvent("no_target", err.Error(), nil)
-		s.recordPick(ctx, scan, nil, "failed", nil)
+		p.statusEvent("no_target", err.Error(), nil)
+		p.recordPick(ctx, scan, nil, "failed", nil)
 		return nil, err
 	}
 	targets, total := scan.targets, scan.total
@@ -323,14 +292,14 @@ func (s *snackRestockerRestocker) runPick(ctx context.Context, cmd map[string]in
 		}
 		targets = targets[:maxBags]
 	}
-	s.statusEvent("targets_found",
+	p.statusEvent("targets_found",
 		fmt.Sprintf("%d segments, %d plausible; trying the best %d", total, len(scan.targets), len(targets)),
 		map[string]interface{}{"candidates": total, "plausible": len(scan.targets), "rejected": rejected, "trying": len(targets)})
 	attemptCount := 0
 	var chosen *snackTarget
 	// fail records the snapshot for an error that ends the pick after the scan.
 	fail := func(err error) (map[string]interface{}, error) {
-		s.recordPick(ctx, scan, chosen, "error", nil)
+		p.recordPick(ctx, scan, chosen, "error", nil)
 		return nil, err
 	}
 
@@ -359,31 +328,32 @@ func (s *snackRestockerRestocker) runPick(ctx context.Context, cmd map[string]in
 	}
 	finish := func(status string) map[string]interface{} {
 		result["pick_snack"] = status
+		result["status"] = status
 		result["attempts"] = attempts
 		result["steps"] = steps
 		result["steps_completed"] = step
-		s.recordPick(ctx, scan, chosen, status, result)
+		p.recordPick(ctx, scan, chosen, status, result)
 		return result
 	}
 	posesFor := func(t *snackTarget) (r3.Vector, r3.Vector) {
-		return r3.Vector{X: t.center.X, Y: t.center.Y, Z: hoverHeight(t.topZ, approachMm, hoverAboveRimMm)},
+		return r3.Vector{X: t.center.X, Y: t.center.Y, Z: hoverHeight(t.topZ, approachMm, hoverAboveRimMm, p.cfg.rimZ)},
 			r3.Vector{X: t.center.X, Y: t.center.Y, Z: t.topZ - graspDepthMm}
 	}
 
 	if dryRun {
 		hover, grasp := posesFor(targets[0])
-		selectBag(1, targets[0], straightDownAngles()[0], hover, grasp)
+		selectBag(1, targets[0], straightDownAngles(p.cfg.rotations)[0], hover, grasp)
 		return finish("planned"), nil
 	}
 
-	if err := s.setGripper(ctx, gripperOpen, next(), &steps); err != nil {
+	if err := p.openGripper(ctx, next(), &steps); err != nil {
 		return fail(err)
 	}
 	for i, t := range targets {
 		hover, grasp := posesFor(t)
-		s.logger.Infof("pick: trying bag %d of %d, %q (confidence %.2f), center (%.0f, %.0f, %.0f) mm, top z %.0f mm",
+		p.logger.Infof("pick: trying bag %d of %d, %q (confidence %.2f), center (%.0f, %.0f, %.0f) mm, top z %.0f mm",
 			i+1, len(targets), t.label, t.confidence, t.center.X, t.center.Y, t.center.Z, t.topZ)
-		angles := straightDownAngles()
+		angles := straightDownAngles(p.cfg.rotations)
 		for k := 0; k < len(angles); k++ {
 			angle := angles[k]
 			bag := fmt.Sprintf("bag %d (%.2f) at rotation %.0f tilt %.0f", i+1, t.confidence, angle.rotationDeg, angle.tiltDeg)
@@ -391,7 +361,7 @@ func (s *snackRestockerRestocker) runPick(ctx context.Context, cmd map[string]in
 			// try the next angle or bag. The arm is left at the last pose
 			// it reached, and the next move plans from there.
 			refused := func(stage string, err error) {
-				s.logger.Infof("pick: bag %d rotation %.0f tilt %.0f: %s refused: %v",
+				p.logger.Infof("pick: bag %d rotation %.0f tilt %.0f: %s refused: %v",
 					i+1, angle.rotationDeg, angle.tiltDeg, stage, err)
 				scan.notes[t.index] = fmt.Sprintf("bag %d: %s refused", i+1, stage)
 				scan.failed[t.index] = true
@@ -400,7 +370,7 @@ func (s *snackRestockerRestocker) runPick(ctx context.Context, cmd map[string]in
 					"bag": i + 1, "rotation_deg": angle.rotationDeg, "tilt_deg": angle.tiltDeg,
 					"stage": stage, "error": err.Error(),
 				}
-				s.statusEvent(stage+"_refused", fmt.Sprintf("%s: %s refused: %v", bag, stage, err),
+				p.statusEvent(stage+"_refused", fmt.Sprintf("%s: %s refused: %v", bag, stage, err),
 					map[string]interface{}{"attempts": attemptCount, "last_refusal": refusal})
 				attempts = append(attempts, map[string]interface{}{
 					"bag":          i + 1,
@@ -412,17 +382,17 @@ func (s *snackRestockerRestocker) runPick(ctx context.Context, cmd map[string]in
 					"error":        err.Error(),
 				})
 			}
-			s.statusEvent("hovering", "moving above "+bag, map[string]interface{}{"target": map[string]interface{}{
+			p.statusEvent("hovering", "moving above "+bag, map[string]interface{}{"target": map[string]interface{}{
 				"bag": i + 1, "segment": t.index + 1, "label": t.label, "confidence": t.confidence,
 				"center_mm": vec(t.center), "top_z_mm": t.topZ, "rotation_deg": angle.rotationDeg, "tilt_deg": angle.tiltDeg,
 			}})
-			if err := s.moveTCP(ctx, "hover above snack", hover, angle, nil, next(), &steps); err != nil {
+			if err := p.moveTCP(ctx, "hover above snack", hover, angle, nil, next(), &steps); err != nil {
 				if ctx.Err() != nil {
 					return fail(err)
 				}
 				refused("hover", err)
-				if angle.tiltDeg == 0 {
-					angles = append(angles, graspAngle{rotationDeg: angle.rotationDeg, tiltDeg: hoverFallbackTiltDeg})
+				if angle.tiltDeg == 0 && p.cfg.fallbackTiltDeg > 0 {
+					angles = append(angles, graspAngle{rotationDeg: angle.rotationDeg, tiltDeg: p.cfg.fallbackTiltDeg})
 				}
 				continue
 			}
@@ -430,8 +400,8 @@ func (s *snackRestockerRestocker) runPick(ctx context.Context, cmd map[string]in
 				selectBag(i+1, t, angle, hover, grasp)
 				return finish("hovering"), nil
 			}
-			s.statusEvent("descending", "descending to "+bag, nil)
-			if err := s.moveTCP(ctx, "descend to snack", grasp, angle, straightDown, next(), &steps); err != nil {
+			p.statusEvent("descending", "descending to "+bag, nil)
+			if err := p.moveTCP(ctx, "descend to snack", grasp, angle, straightDown, next(), &steps); err != nil {
 				if ctx.Err() != nil {
 					return fail(err)
 				}
@@ -440,19 +410,19 @@ func (s *snackRestockerRestocker) runPick(ctx context.Context, cmd map[string]in
 			}
 			// At the bag: from here a failure is not retried.
 			selectBag(i+1, t, angle, hover, grasp)
-			s.statusEvent("gripping", "closing gripper on "+bag, nil)
-			if err := s.setGripper(ctx, gripperClose, next(), &steps); err != nil {
+			p.statusEvent("gripping", "closing gripper on "+bag, nil)
+			if err := p.closeGripper(ctx, next(), &steps); err != nil {
 				return fail(err)
 			}
-			s.statusEvent("lifting", "lifting "+bag, nil)
-			if err := s.moveTCP(ctx, "lift snack", hover, angle, straightDown, next(), &steps); err != nil {
+			p.statusEvent("lifting", "lifting "+bag, nil)
+			if err := p.moveTCP(ctx, "lift snack", hover, angle, straightDown, next(), &steps); err != nil {
 				return fail(err)
 			}
 			return finish("complete"), nil
 		}
 	}
 	result["error"] = fmt.Sprintf("could not reach any of the %d plausible bags at rotations %v; see attempts",
-		len(targets), gripperRotations)
+		len(targets), p.cfg.rotations)
 	return finish("failed"), nil
 }
 
@@ -463,7 +433,7 @@ var placePoses = []string{"restock-4-view-drawer", "restock-5-drop"}
 // How many pick-then-place rounds pick_and_place runs, by default.
 const defaultPlaceRounds = 2
 
-// runPickPlace runs pick_and_place: rounds of pick_snack, each followed by
+// runPickPlace runs pick_and_place: rounds of the picker's pick, each followed by
 // moving the bag through placePoses and opening the gripper to drop it. It
 // takes the same options as pick_snack plus "rounds". It stops at the first
 // round whose pick does not complete, including a dry_run or hover_only pick.
@@ -484,8 +454,8 @@ func (s *snackRestockerRestocker) runPickPlace(ctx context.Context, cmd map[stri
 	}
 
 	for r := 1; r <= rounds; r++ {
-		s.statusEvent("", "", map[string]interface{}{"round": r, "rounds": rounds, "rounds_completed": completed})
-		pick, err := s.runPick(ctx, cmd)
+		s.picker.statusEvent("", "", map[string]interface{}{"round": r, "rounds": rounds, "rounds_completed": completed})
+		pick, err := s.picker.runPick(ctx, cmd)
 		if err != nil {
 			return nil, fmt.Errorf("round %d pick: %w", r, err)
 		}
@@ -506,18 +476,18 @@ func (s *snackRestockerRestocker) runPickPlace(ctx context.Context, cmd map[stri
 			return step
 		}
 		for _, name := range placePoses {
-			s.statusEvent("placing", fmt.Sprintf("round %d: moving to %s", r, name), nil)
+			s.picker.statusEvent("placing", fmt.Sprintf("round %d: moving to %s", r, name), nil)
 			if err := s.goToPose(ctx, name, next(), &steps); err != nil {
 				return nil, fmt.Errorf("round %d place: %w", r, err)
 			}
 		}
-		s.statusEvent("dropping", fmt.Sprintf("round %d: opening gripper over the drawer", r), nil)
+		s.picker.statusEvent("dropping", fmt.Sprintf("round %d: opening gripper over the drawer", r), nil)
 		if err := s.setGripper(ctx, gripperOpen, next(), &steps); err != nil {
 			return nil, fmt.Errorf("round %d place: %w", r, err)
 		}
 		round["place_steps"] = steps
 		completed++
-		s.statusEvent("round_complete", fmt.Sprintf("round %d of %d placed", r, rounds),
+		s.picker.statusEvent("round_complete", fmt.Sprintf("round %d of %d placed", r, rounds),
 			map[string]interface{}{"rounds_completed": completed})
 	}
 	return finish("complete"), nil

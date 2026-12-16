@@ -10,6 +10,7 @@ import (
 	"github.com/golang/geo/r3"
 	toggleswitch "go.viam.com/rdk/components/switch"
 	"go.viam.com/rdk/logging"
+	"go.viam.com/rdk/resource"
 	"go.viam.com/rdk/services/motion"
 	"go.viam.com/rdk/spatialmath"
 	"go.viam.com/rdk/testutils/inject"
@@ -33,7 +34,7 @@ func angleOf(p r3.Vector, o spatialmath.Orientation) (graspAngle, bool) {
 	for _, tilt := range []float64{0, hoverFallbackTiltDeg} {
 		for _, rot := range gripperRotations {
 			a := graspAngle{rotationDeg: rot, tiltDeg: tilt}
-			if spatialmath.OrientationAlmostEqual(o, toolOrientation(p, a)) {
+			if spatialmath.OrientationAlmostEqual(o, toolOrientation(p, a, &xArmBin)) {
 				return a, true
 			}
 		}
@@ -88,12 +89,12 @@ func newPickRig(t *testing.T, sam3Resp map[string]interface{}) *pickRig {
 		return sam3Resp, nil
 	}
 
+	logger := logging.NewTestLogger(t)
 	rig.s = &snackRestockerRestocker{
-		logger:     logging.NewTestLogger(t),
+		logger:     logger,
 		gripper:    g,
 		switches:   map[string]toggleswitch.Switch{pickViewSwitch: sw},
-		vision:     v,
-		motion:     m,
+		picker:     newPicker(resource.Name{}, logger, restockerPickSettings(Config{}), g, v, m, sw),
 		state:      initialState,
 		cancelFunc: func() {},
 	}
@@ -200,7 +201,11 @@ func TestPickSnackErrors(t *testing.T) {
 }
 
 func TestPickSnackWithoutServices(t *testing.T) {
-	s := &snackRestockerRestocker{logger: logging.NewTestLogger(t), state: initialState, cancelFunc: func() {}}
+	logger := logging.NewTestLogger(t)
+	s := &snackRestockerRestocker{
+		logger: logger, state: initialState, cancelFunc: func() {},
+		picker: newPicker(resource.Name{}, logger, restockerPickSettings(Config{}), inject.NewGripper(gripperName), nil, nil, nil),
+	}
 	resp, _ := s.DoCommand(context.Background(), map[string]interface{}{"pick_snack": true})
 	if resp["pick_snack"] != "failed" {
 		t.Fatalf("missing services: %v", resp)
@@ -328,7 +333,8 @@ func TestHoverHeightIsCappedNearTheRim(t *testing.T) {
 		{383, 120, 383 + minApproachMm}, // above the cap: keep minimum clearance
 		{383, 20, 403},                  // a smaller approach than the minimum is honored
 	} {
-		if got := hoverHeight(tc.topZ, tc.approach, defaultHoverAboveRimMm); got != tc.want {
+		rim := binRimZ
+		if got := hoverHeight(tc.topZ, tc.approach, defaultHoverAboveRimMm, &rim); got != tc.want {
 			t.Fatalf("hoverHeight(%v, %v) = %v, want %v", tc.topZ, tc.approach, got, tc.want)
 		}
 	}
@@ -401,7 +407,7 @@ func TestPickSnackTriesTiltedHoversBeforeTheNextBag(t *testing.T) {
 
 func TestToolOrientationLeansWristTowardBinCenter(t *testing.T) {
 	nearLeftEdge := r3.Vector{X: 250, Y: -280, Z: 200}
-	o := toolOrientation(nearLeftEdge, graspAngle{tiltDeg: hoverFallbackTiltDeg})
+	o := toolOrientation(nearLeftEdge, graspAngle{tiltDeg: hoverFallbackTiltDeg}, &xArmBin)
 	if o.OY <= 0 || math.Abs(o.OX) > 1e-9 {
 		t.Fatalf("tool should point toward the near wall so the wrist leans in: %+v", o)
 	}
@@ -413,7 +419,7 @@ func TestToolOrientationLeansWristTowardBinCenter(t *testing.T) {
 func TestPickSnackUsesConfiguredGraspDepth(t *testing.T) {
 	depth := 35.0
 	rig := newPickRig(t, twoBags())
-	rig.s.cfg.GraspDepthMm = &depth
+	rig.s.picker.cfg = restockerPickSettings(Config{GraspDepthMm: &depth})
 	resp, _ := rig.s.DoCommand(context.Background(), map[string]interface{}{"pick_snack": true, "dry_run": true})
 	if grasp := resp["grasp_mm"].(map[string]interface{}); grasp["z"] != 100-depth {
 		t.Fatalf("grasp should use the configured depth: %v", grasp)

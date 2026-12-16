@@ -28,7 +28,7 @@ func TestPickStatusIsLiveDuringThePick(t *testing.T) {
 	var seen []map[string]interface{}
 	// The fake planner runs mid-pick, so it can read the status as a poller would.
 	rig.refuse = func(p r3.Vector, a graspAngle) bool {
-		seen = append(seen, rig.s.pickStatusReport(false))
+		seen = append(seen, rig.s.picker.statusReport(false))
 		return p.Z == 80 // bag 1's descend is refused at both rotations
 	}
 	resp, _ := rig.s.DoCommand(context.Background(), map[string]interface{}{"pick_snack": true})
@@ -78,7 +78,7 @@ func TestPickStatusIsLiveDuringThePick(t *testing.T) {
 func TestPickStatusWhenNothingIsFound(t *testing.T) {
 	rig := newPickRig(t, map[string]interface{}{"objects": []interface{}{}})
 	rig.s.DoCommand(context.Background(), map[string]interface{}{"pick_snack": true})
-	st := rig.s.pickStatusReport(true)
+	st := rig.s.picker.statusReport(true)
 	if st["phase"] != "failed" || st["running"] != false || st["message"] != "no snack bags found" {
 		t.Fatalf("status: %v", st)
 	}
@@ -93,7 +93,7 @@ func TestPickStatusNewRunClearsTheOldOne(t *testing.T) {
 	rig.s.DoCommand(context.Background(), map[string]interface{}{"pick_snack": true})
 	rig.refuse = nil
 	rig.s.DoCommand(context.Background(), map[string]interface{}{"pick_snack": true, "dry_run": true})
-	st := rig.s.pickStatusReport(true)
+	st := rig.s.picker.statusReport(true)
 	if st["run"] != 2 || st["phase"] != "planned" || st["attempts"] != 0 || st["last_refusal"] != nil {
 		t.Fatalf("second run should not carry the first run's failures: %v", st)
 	}
@@ -102,7 +102,7 @@ func TestPickStatusNewRunClearsTheOldOne(t *testing.T) {
 func TestPickAndPlaceStatusTracksRounds(t *testing.T) {
 	rig := withPlacePoses(newPickRig(t, twoBags()))
 	rig.s.DoCommand(context.Background(), map[string]interface{}{"pick_and_place": true})
-	st := rig.s.pickStatusReport(true)
+	st := rig.s.picker.statusReport(true)
 	if st["command"] != "pick_and_place" || st["phase"] != "complete" || st["rounds_completed"] != 2 || st["round"] != 2 {
 		t.Fatalf("status: %v", st)
 	}

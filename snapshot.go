@@ -13,7 +13,7 @@ import (
 	"go.viam.com/rdk/app"
 )
 
-// Per-pick snapshot: after each pick_snack, sam3-vision draws the frame it
+// Per-pick snapshot: after each pick, the vision service (sam3-vision) draws the frame it
 // segmented with every candidate labeled and the chosen bag highlighted, and
 // the image is uploaded to Viam data so each pick can be reviewed later.
 
@@ -44,7 +44,7 @@ func shortReason(reason string) string {
 
 // recordPick uploads the snapshot for one pick_snack run. It never fails the
 // pick: problems are logged and reported in result as snapshot_error.
-func (s *snackRestockerRestocker) recordPick(
+func (p *picker) recordPick(
 	ctx context.Context, scan *sam3Scan, chosen *snackTarget, status string, result map[string]interface{},
 ) {
 	if scan == nil || scan.snapshotID == "" {
@@ -54,7 +54,7 @@ func (s *snackRestockerRestocker) recordPick(
 		if result != nil {
 			result[k] = v
 		}
-		s.statusEvent("", "", map[string]interface{}{k: v})
+		p.statusEvent("", "", map[string]interface{}{k: v})
 	}
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), snapshotTimeout)
 	defer cancel()
@@ -75,7 +75,7 @@ func (s *snackRestockerRestocker) recordPick(
 			failed = append(failed, float64(i))
 		}
 	}
-	resp, err := s.vision.DoCommand(ctx, map[string]interface{}{
+	resp, err := p.vision.DoCommand(ctx, map[string]interface{}{
 		"command":        "render_pick",
 		"snapshot_id":    scan.snapshotID,
 		"target":         target,
@@ -98,64 +98,64 @@ func (s *snackRestockerRestocker) recordPick(
 		}
 	}
 	if err != nil {
-		s.logger.Warnf("pick snapshot: %s render_pick: %v", sam3VisionName, err)
+		p.logger.Warnf("pick snapshot: %s render_pick: %v", p.cfg.visionName, err)
 		set("snapshot_error", "render_pick: "+err.Error())
 		return
 	}
 
-	upload := s.uploadSnapshot
+	upload := p.uploadSnapshot
 	if upload == nil {
-		upload = s.uploadSnapshotToData
+		upload = p.uploadSnapshotToData
 	}
 	id, err := upload(ctx, jpeg, []string{snapshotTag, snapshotTag + "_" + status})
 	if err != nil {
-		s.logger.Warnf("pick snapshot: upload: %v", err)
+		p.logger.Warnf("pick snapshot: upload: %v", err)
 		set("snapshot_error", "upload: "+err.Error())
 		return
 	}
-	s.logger.Infof("pick snapshot uploaded: binary data id %s (tags %s, %s_%s)", id, snapshotTag, snapshotTag, status)
+	p.logger.Infof("pick snapshot uploaded: binary data id %s (tags %s, %s_%s)", id, snapshotTag, snapshotTag, status)
 	set("snapshot_binary_data_id", id)
 }
 
 // uploadSnapshotToData uploads to Viam data as this service's pick_snack
 // capture, using the API key viam-server gives the module.
-func (s *snackRestockerRestocker) uploadSnapshotToData(ctx context.Context, jpeg []byte, tags []string) (string, error) {
+func (p *picker) uploadSnapshotToData(ctx context.Context, jpeg []byte, tags []string) (string, error) {
 	partID := os.Getenv("VIAM_MACHINE_PART_ID")
 	if partID == "" {
 		return "", errors.New("VIAM_MACHINE_PART_ID is not set")
 	}
-	client, err := s.dataClient(ctx)
+	client, err := p.dataClient(ctx)
 	if err != nil {
 		return "", err
 	}
 	now := time.Now()
 	return client.DataClient().BinaryDataCaptureUpload(
-		ctx, jpeg, partID, "rdk:service:generic", s.name.ShortName(), snapshotMethod, ".jpg",
+		ctx, jpeg, partID, "rdk:service:generic", p.name.ShortName(), snapshotMethod, ".jpg",
 		&app.BinaryDataCaptureUploadOptions{Tags: tags, DataRequestTimes: &[2]time.Time{now, now}},
 	)
 }
 
-func (s *snackRestockerRestocker) dataClient(ctx context.Context) (*app.ViamClient, error) {
-	s.viamClientMu.Lock()
-	defer s.viamClientMu.Unlock()
-	if s.viamClient != nil {
-		return s.viamClient, nil
+func (p *picker) dataClient(ctx context.Context) (*app.ViamClient, error) {
+	p.viamClientMu.Lock()
+	defer p.viamClientMu.Unlock()
+	if p.viamClient != nil {
+		return p.viamClient, nil
 	}
-	client, err := app.CreateViamClientFromEnvVars(ctx, nil, s.logger)
+	client, err := app.CreateViamClientFromEnvVars(ctx, nil, p.logger)
 	if err != nil {
 		return nil, fmt.Errorf("connect to Viam app: %w", err)
 	}
-	s.viamClient = client
+	p.viamClient = client
 	return client, nil
 }
 
-func (s *snackRestockerRestocker) closeDataClient() {
-	s.viamClientMu.Lock()
-	defer s.viamClientMu.Unlock()
-	if s.viamClient != nil {
-		if err := s.viamClient.Close(); err != nil {
-			s.logger.Debugf("closing Viam app client: %v", err)
+func (p *picker) closeDataClient() {
+	p.viamClientMu.Lock()
+	defer p.viamClientMu.Unlock()
+	if p.viamClient != nil {
+		if err := p.viamClient.Close(); err != nil {
+			p.logger.Debugf("closing Viam app client: %v", err)
 		}
-		s.viamClient = nil
+		p.viamClient = nil
 	}
 }
