@@ -6,11 +6,16 @@ import (
 	"fmt"
 	"math"
 
+	"strings"
+
 	"github.com/golang/geo/r3"
 	"go.viam.com/rdk/motionplan"
 	"go.viam.com/rdk/referenceframe"
 	"go.viam.com/rdk/services/motion"
 	"go.viam.com/rdk/spatialmath"
+	viz "go.viam.com/rdk/vision"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 // Vision-guided pick: look at the bin, ask the vision service for the
@@ -136,15 +141,10 @@ type sam3Scan struct {
 // the ones that could be a real bag in the bin, in the same order. The scan
 // is returned with the error when there are segments but none is plausible.
 func (p *picker) findSnacks(ctx context.Context) (*sam3Scan, error) {
-	resp, err := p.vision.DoCommand(ctx, map[string]interface{}{"command": "get_object_point_clouds"})
+	objects, snapshotID, err := p.segments(ctx)
 	if err != nil {
-		return nil, fmt.Errorf("%s get_object_point_clouds: %w", p.cfg.visionName, err)
+		return nil, err
 	}
-	if msg, ok := resp["error"]; ok {
-		return nil, fmt.Errorf("%s: %v", p.cfg.visionName, msg)
-	}
-	objects, _ := resp["objects"].([]interface{})
-	snapshotID, _ := resp["snapshot_id"].(string)
 	scan := &sam3Scan{total: len(objects), snapshotID: snapshotID, notes: map[int]string{}, failed: map[int]bool{}}
 	if len(objects) == 0 {
 		return scan, errors.New("no snack bags found")
@@ -167,6 +167,99 @@ func (p *picker) findSnacks(ctx context.Context) (*sam3Scan, error) {
 			len(objects), reasons[0])
 	}
 	return scan, nil
+}
+
+// segments asks the vision service for its segments, best first, in the
+// get_object_point_clouds DoCommand's shape. A service without that DoCommand,
+// such as viam:sam3-detector:sam3-segments, is asked through the standard
+// GetObjectPointClouds instead, and remembered so later picks skip the
+// DoCommand. snapshotID is empty on the standard path, which has no snapshots.
+func (p *picker) segments(ctx context.Context) ([]interface{}, string, error) {
+	if !p.standardSegments.Load() {
+		resp, err := p.vision.DoCommand(ctx, map[string]interface{}{"command": "get_object_point_clouds"})
+		var msg interface{}
+		if err == nil {
+			msg = resp["error"]
+		}
+		switch {
+		case err == nil && msg == nil:
+			objects, _ := resp["objects"].([]interface{})
+			snapshotID, _ := resp["snapshot_id"].(string)
+			return objects, snapshotID, nil
+		case isUnsupported(err, msg):
+			p.logger.Infof("%s has no get_object_point_clouds DoCommand; using the standard GetObjectPointClouds", p.cfg.visionName)
+			p.standardSegments.Store(true)
+		case err != nil:
+			return nil, "", fmt.Errorf("%s get_object_point_clouds: %w", p.cfg.visionName, err)
+		default:
+			return nil, "", fmt.Errorf("%s: %v", p.cfg.visionName, msg)
+		}
+	}
+	objs, err := p.vision.GetObjectPointClouds(ctx, p.cfg.cameraName, nil)
+	if err != nil {
+		return nil, "", fmt.Errorf("%s GetObjectPointClouds: %w", p.cfg.visionName, err)
+	}
+	objects := make([]interface{}, 0, len(objs))
+	for _, o := range objs {
+		objects = append(objects, objectSegment(o))
+	}
+	return objects, "", nil
+}
+
+// isUnsupported reports whether a DoCommand reply means the service has no
+// get_object_point_clouds command, rather than that the command failed.
+func isUnsupported(err error, msg interface{}) bool {
+	text := ""
+	switch {
+	case err != nil:
+		if status.Code(err) == codes.Unimplemented {
+			return true
+		}
+		text = err.Error()
+	case msg != nil:
+		text = fmt.Sprint(msg)
+	}
+	text = strings.ToLower(text)
+	for _, s := range []string{"unknown command", "unsupported command", "not implemented", "unimplemented"} {
+		if strings.Contains(text, s) {
+			return true
+		}
+	}
+	return false
+}
+
+// objectSegment turns a standard point cloud object into the
+// get_object_point_clouds segment shape parseSnack reads. Its box comes from
+// the points' extent, or from its geometry when it has no points. The standard
+// API carries no confidence and, through the Go client, no frame: the segment
+// is assumed to be in the world frame, as viam:sam3-detector:sam3-segments
+// returns it when it can reach the frame system.
+func objectSegment(o *viz.Object) map[string]interface{} {
+	seg := map[string]interface{}{"reference_frame": referenceframe.World, "label": ""}
+	if o.Geometry != nil {
+		seg["label"] = o.Geometry.Label()
+	}
+	var min, max r3.Vector
+	switch {
+	case o.PointCloud != nil && o.PointCloud.Size() > 0:
+		md := o.PointCloud.MetaData()
+		min = r3.Vector{X: md.MinX, Y: md.MinY, Z: md.MinZ}
+		max = r3.Vector{X: md.MaxX, Y: md.MaxY, Z: md.MaxZ}
+	case o.Geometry != nil:
+		center := o.Geometry.Pose().Point()
+		dims := o.Geometry.ToProtobuf().GetBox().GetDimsMm()
+		half := r3.Vector{X: dims.GetX() / 2, Y: dims.GetY() / 2, Z: dims.GetZ() / 2}
+		min, max = center.Sub(half), center.Add(half)
+	default:
+		return seg
+	}
+	vec := func(v r3.Vector) map[string]interface{} {
+		return map[string]interface{}{"x": v.X, "y": v.Y, "z": v.Z}
+	}
+	seg["center_mm"] = vec(min.Add(max).Mul(0.5))
+	seg["dims_mm"] = vec(max.Sub(min))
+	seg["max_mm"] = vec(max)
+	return seg
 }
 
 // parseSnack returns the target for one sam3 segment, or nil and the reason

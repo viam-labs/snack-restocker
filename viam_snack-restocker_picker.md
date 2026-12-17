@@ -9,7 +9,7 @@ It has two modes:
 - **Vision** (default): segment the bin, pick the best bag it can reach.
 - **Fixed**: replay three saved poses (find, reach, lift) with no vision. This only grabs a bag if one is where the reach pose was taught.
 
-With `fallback_to_fixed`, a vision pick that finds no bag it can reach runs the fixed pick instead, so a restock keeps going when SAM3 is down. It runs the same pick as the `restocker` model's `pick_snack`; see [`pick_snack`](README.md#pick_snack) for the full description of how bags are chosen and approached.
+With `fallback_to_fixed`, a vision pick that finds no bag it can reach runs the fixed pick instead, so a restock keeps going when SAM3 is down. See [The vision pick](#the-vision-pick) for how bags are chosen and approached.
 
 ## Configuration
 
@@ -35,7 +35,8 @@ With `fallback_to_fixed`, a vision pick that finds no bag it can reach runs the 
 | `mode` | string | Optional | `vision` | `vision` or `fixed`. A call's `mode` overrides it. |
 | `fixed_pick_poses` | list of 3 strings | For `fixed` mode or `fallback_to_fixed` | none | [`erh:vmodutils:arm-position-saver`](https://app.viam.com/module/erh/vmodutils) switches for the fixed pick, in order: find (open the gripper here), reach (close it here), lift. |
 | `fallback_to_fixed` | bool | Optional | `false` | Run the fixed pick when a vision pick finds no bag it can reach. See [Fallback](#fallback). |
-| `vision` | string | Required unless `mode` is `fixed` | | Vision service that answers `DoCommand({"command": "get_object_point_clouds"})` with `{"objects": [...], "snapshot_id": "..."}`, best first. |
+| `vision` | string | Required unless `mode` is `fixed` | | Vision service that returns the bags' point clouds. See [Vision services](#vision-services). |
+| `camera` | string | Optional | `""` | Camera name passed to the vision service's standard `GetObjectPointClouds`. Only used when the service has no `get_object_point_clouds` DoCommand; set it to the service's own camera, such as `camera-forehead`. |
 | `tcp_frame` | string | Required with `vision` | | Frame the motion planner moves onto the bag: the gripper's tool center point. |
 | `motion` | string | Optional | `builtin` | Motion service. |
 | `view_pose` | string | Optional | none | An [`erh:vmodutils:arm-position-saver`](https://app.viam.com/module/erh/vmodutils) switch to go to (`SetPosition(2)`) before segmenting. Unset: segment from wherever the arm is. |
@@ -52,6 +53,19 @@ With `fallback_to_fixed`, a vision pick that finds no bag it can reach runs the 
 | `step_delay_ms` | number | Optional | `1000` | Pause after every move and gripper command. |
 
 Segments must also be in the `world` frame and have a largest side of 40 to 400 mm.
+
+## Vision services
+
+The picker works with two kinds of vision service:
+
+- **One with a `get_object_point_clouds` DoCommand**, such as `viam:sam3-vision:sam3-segments`, which answers `{"objects": [...], "snapshot_id": "..."}`, best first, each with a `confidence` and a `reference_frame`. Segments outside the `world` frame are skipped. This is the only kind that gives per-pick snapshots, through its `render_pick` DoCommand.
+- **Any service with the standard `GetObjectPointClouds`**, such as `viam:sam3-detector:sam3-segments`. The picker switches to it the first time the DoCommand comes back as unknown or unimplemented, and uses it for every later pick. Each object's center, size and top come from the extent of its points, or from its box when it has no points.
+
+On the standard path:
+
+- **No confidence:** bags are tried in the order the service returns them, and `confidence` is `0`.
+- **No frame check:** the Go client drops the objects' reference frame, so the picker assumes the `world` frame. `viam:sam3-detector:sam3-segments` returns world-frame clouds when it can reach the machine's frame system, and camera-frame clouds (with only a warning in its logs) when it can't. Check `center_mm` in a dry run before any move, and set `bin_bounds_mm` so a cloud in the wrong frame is skipped instead of picked.
+- **No snapshots.**
 
 ## Fixed pick and fallback
 

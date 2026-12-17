@@ -7,6 +7,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/golang/geo/r3"
@@ -93,6 +94,9 @@ type PickerConfig struct {
 
 	Motion   string `json:"motion,omitempty"`
 	ViewPose string `json:"view_pose,omitempty"`
+	// Camera is passed to the vision service's standard GetObjectPointClouds,
+	// used when the service has no get_object_point_clouds DoCommand.
+	Camera string `json:"camera,omitempty"`
 
 	RimZMm          *float64         `json:"rim_z_mm,omitempty"`
 	BinBoundsMm     *BinBoundsConfig `json:"bin_bounds_mm,omitempty"`
@@ -202,6 +206,7 @@ func (cfg *PickerConfig) settings() pickSettings {
 		motionName:      cfg.motionName(),
 		tcpFrame:        cfg.TCPFrame,
 		viewPoseName:    cfg.ViewPose,
+		cameraName:      cfg.Camera,
 		rimZ:            cfg.RimZMm,
 		hoverAboveRimMm: orDefault(cfg.HoverAboveRimMm, defaultHoverAboveRimMm),
 		approachMm:      orDefault(cfg.ApproachMm, defaultApproachMm),
@@ -235,6 +240,7 @@ type pickSettings struct {
 	motionName   string
 	tcpFrame     string
 	viewPoseName string // "" segments from the current pose
+	cameraName   string // camera for the standard GetObjectPointClouds call
 
 	rimZ *float64   // nil: no hover cap
 	bin  *binBounds // nil: no position check on segments
@@ -289,6 +295,11 @@ type picker struct {
 	viewPose toggleswitch.Switch // nil: segment from the current pose
 	// The fixed pick's find, reach and lift switches; nil without fixed_pick_poses.
 	fixedPoses []toggleswitch.Switch
+
+	// standardSegments is set once the vision service turns out to have no
+	// get_object_point_clouds DoCommand; later picks call the standard
+	// GetObjectPointClouds directly.
+	standardSegments atomic.Bool
 
 	// Per-pick snapshots; uploadSnapshot overrides the upload in tests.
 	uploadSnapshot snapshotUploader

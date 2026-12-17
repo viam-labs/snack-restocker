@@ -171,7 +171,7 @@ func TestPickSnackFullGrab(t *testing.T) {
 func TestPickSnackErrors(t *testing.T) {
 	cases := map[string]map[string]interface{}{
 		"no bags":   {"objects": []interface{}{}},
-		"sam3 err":  {"error": "unknown command: get_object_point_clouds"},
+		"sam3 err":  {"error": "sam3 model is not loaded"},
 		"cam frame": {"objects": []interface{}{map[string]interface{}{"reference_frame": "cam"}}},
 	}
 	for name, sam3Resp := range cases {
